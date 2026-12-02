@@ -66,11 +66,26 @@ file://<path>[@manifest:<key>][@location:<name>]@runtime:<basename>:digest:<64-l
 ```
 
 The declaration also works with the existing tarstream identity qualifiers. It
-names the required guest runtime by UTF-8 `.bundle` basename (at most 255 bytes,
+names the required guest runtime by UTF-8 basename (at most 255 bytes,
 no path or control characters) and
 declared content digest. Ordinary colons in a basename are allowed; parsing uses
 the final `:digest:` separator. Reserved qualifier markers remain reserved.
-`@runtime` must be unique and terminal; malformed declarations are rejected.
+No filename extension is required. These limits describe the optional metadata
+encoding, not which runtime artifacts a sandbox may use.
+
+`ParseRef` recognizes declarations after the existing file identity/location
+qualifiers, or after a manifest key. Runtime markers inside a qualified file's
+path remain literal, as in the original file grammar. For a bare file reference,
+the exact `@runtime:` marker retains its v0.2.0 snapshot meaning. A declaration
+must be unique, terminal and valid once that boundary identifies it.
+
+`ParseBaseRef` parses only the original file/manifest grammar. Use it for fields
+that explicitly name host artifacts, where even a complete annotation-looking
+filename must remain literal. For example, a bare
+`file://name@runtime:old:digest:<hex>` can mean a filename or a snapshot
+declaration; the field's context determines which parser to use. Do not use the
+base parser as a fallback after an invalid snapshot declaration. Metadata appended
+after a file identity/location qualifier is still invalid in the base grammar.
 
 `Ref.Runtime` carries this metadata. `Ref.Base()` removes it for content lookup,
 immutable parents and physical carriers; `ParseKeyRef` validates an annotated
