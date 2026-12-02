@@ -72,10 +72,21 @@ manifest://<key>@runtime:<basename>:digest:<64-lowercase-hex>
 file://<path>[@manifest:<key>][@location:<name>]@runtime:<basename>:digest:<64-lowercase-hex>
 ```
 
-Manifest、Bundle 和 tarstream 引用均可携带该声明。basename 是 UTF-8 `.bundle` 文件名，最长 255 字节，
+Manifest、Bundle 和 tarstream 引用均可携带该声明。basename 是 UTF-8 文件名，最长 255 字节，
 不能包含路径或控制字符；允许普通
 冒号，以最后一个 `:digest:` 分隔名称和摘要，已有 qualifier 标记仍是保留标记。
-格式错误或重复声明必须报错，不能降级为旧引用。
+文件名没有后缀要求。这些限制仅描述可选调度声明的编码，不限定沙箱可使用的 runtime 文件名。
+
+`ParseRef` 在文件引用原有的 identity/location 限定符之后，或 Manifest key 之后识别
+runtime 声明；带限定符的文件引用中，path 内的 runtime 标记仍按原有语法解释为文件名。
+无原有限定符的文件引用继续使用 v0.2.0 的规则，以精确的 `@runtime:` 标记识别声明。
+边界确定后的声明必须唯一、位于末尾且格式正确。
+
+`ParseBaseRef` 仅解析原有文件/Manifest 语法，适用于明确指定宿主工件的字段，保证
+即使看起来像完整声明的历史文件名也保持原义。例如，裸文件引用
+`file://name@runtime:old:digest:<hex>` 既可能是文件名，也可能是快照声明，必须由字段
+上下文选择解析器。不能在快照声明解析失败后退回 base 解析器。追加在文件
+identity/location 限定符后的声明仍然不符合 base 语法。
 
 `Ref.Runtime` 保存声明，`Ref.Base()` 去掉声明以用于内容查询、不可变父层和物理
 载体引用。`ParseKeyRef` 校验完整声明后返回原内容 key。同一快照迁移位置时保留

@@ -135,7 +135,9 @@ func validateBundleRef(raw string) error {
 			return readerr.Mark(fmt.Errorf("Bundle ref contains a control character"), false)
 		}
 	}
-	ref, err := manifest.ParseRef(raw)
+	// Bundle dependencies name physical carriers, so a legacy @runtime marker
+	// in their basename is literal rather than snapshot scheduling metadata.
+	ref, err := manifest.ParseBaseRef(raw)
 	if err != nil {
 		return readerr.Mark(fmt.Errorf("invalid Bundle file ref %q: %w", raw, err), false)
 	}
@@ -147,9 +149,6 @@ func validateBundleRef(raw string) error {
 	}
 	if ref.DigestScheme != "" || ref.Digest != "" {
 		return readerr.Mark(fmt.Errorf("Bundle ref %q must not contain an identity selector", raw), false)
-	}
-	if !ref.Runtime.IsZero() {
-		return readerr.Mark(fmt.Errorf("Bundle carrier ref %q must not contain a snapshot runtime declaration", raw), false)
 	}
 	if ref.Path == "." || ref.Path == ".." || strings.ContainsAny(ref.Path, `/\\`) {
 		return readerr.Mark(fmt.Errorf("Bundle ref %q path must be a basename", raw), false)

@@ -33,12 +33,28 @@ type Ref struct {
 // contains exactly one content key. File qualifiers, when present, have the
 // fixed order @digest|@hmac|@manifest then @location. Either reference may end
 // with one @runtime:<basename>:digest:<digest> declaration.
+// Within a qualified file reference, @runtime in the path is literal. For a
+// bare file path that itself looks like a declaration, use ParseBaseRef when
+// the caller's context does not permit snapshot metadata.
 func ParseRef(raw string) (Ref, error) {
-	var ref Ref
 	raw, runtime, err := parseRuntimeAnnotation(raw)
 	if err != nil {
-		return ref, err
+		return Ref{}, err
 	}
+	ref, err := ParseBaseRef(raw)
+	if err != nil {
+		return Ref{}, err
+	}
+	ref.Runtime = runtime
+	return ref, nil
+}
+
+// ParseBaseRef parses the original manifest/file grammar without recognizing
+// snapshot runtime metadata. Use it when the field explicitly names a host
+// artifact or another base file: @runtime may be part of its historical path.
+// It is not a fallback for an invalid snapshot declaration.
+func ParseBaseRef(raw string) (Ref, error) {
+	var ref Ref
 	switch {
 	case strings.HasPrefix(raw, RefSchemeManifest+"://"):
 		key, err := ParseHexKey(strings.TrimPrefix(raw, RefSchemeManifest+"://"))
@@ -96,7 +112,6 @@ func ParseRef(raw string) (Ref, error) {
 	default:
 		return ref, fmt.Errorf("ref: unsupported scheme in %q", raw)
 	}
-	ref.Runtime = runtime
 	if err := ref.Validate(); err != nil {
 		return Ref{}, err
 	}
@@ -108,9 +123,6 @@ func ParseRef(raw string) (Ref, error) {
 func (r Ref) Validate() error {
 	if err := r.Runtime.Validate(); err != nil {
 		return err
-	}
-	if strings.Contains(r.Path, "@runtime") {
-		return fmt.Errorf("ref: reserved runtime qualifier in path")
 	}
 	switch r.Scheme {
 	case RefSchemeManifest:
