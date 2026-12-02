@@ -156,6 +156,23 @@ func TestRefsCodecRejectsNonCanonicalInput(t *testing.T) {
 	}
 }
 
+func TestRefsCodecPreservesRuntimeMarkersInCarrierNames(t *testing.T) {
+	refs := []string{
+		"file://dependency@runtime-v1.bundle",
+		"file://dependency@runtime:old.bundle",
+		"file://dependency@runtime:old:digest:" + strings.Repeat("a", 64) + ".bundle",
+		"file://dependency@runtime:old.bundle@location:node.1",
+	}
+	payload, err := EncodeRefs(refs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseRefs(payload)
+	if err != nil || !reflect.DeepEqual(got, refs) {
+		t.Fatalf("legacy carrier names changed: %v, %v", got, err)
+	}
+}
+
 func TestReaderRejectsMetadataOrderLegacyAndUnknownBundleEntries(t *testing.T) {
 	admission := canonicalAdmissionEntry(t)
 	manifest := canonicalManifestEntry(t)
