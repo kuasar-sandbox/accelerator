@@ -52,6 +52,58 @@ func TestLogicalDigestMatchesCarrierFromOneReceivePass(t *testing.T) {
 	}
 }
 
+func TestLogicalDigestSupportsWriterPresenceCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		payload     uint64
+		alternating bool
+	}{
+		{"more-than-stored-extent-limit", uint64(maxSparseExtents+1) * 2 * presencePage, true},
+		{"one-tib", maxPresencePayload, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// These logical capacities need only a presence bitmap: there is no
+			// stored payload. Compare the writer's layout commitment without
+			// allocating, reading, or hashing the multi-GiB logical payload.
+			source := &presencePlanSource{size: tc.payload + 17, payload: tc.payload, kind: sparse.Hole, alternating: tc.alternating}
+			plan, err := makeWritePlan("disk", source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest, err := NewLogicalDigest(context.Background(), "disk", source, source.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, _ := presencePayloadHasher(source.payload, plan.presence)
+			if !bytes.Equal(digest.payload.Sum(nil), want.Sum(nil)) {
+				t.Fatal("logical layout commitment differs from ordinary writer")
+			}
+			if source.reads != 0 || plan.packedSize != 17 {
+				t.Fatalf("unexpected payload work: reads=%d packed=%d", source.reads, plan.packedSize)
+			}
+		})
+	}
+}
+
+func TestLogicalDigestRejectsUnrepresentablePresence(t *testing.T) {
+	for _, source := range []*presencePlanSource{
+		{size: maxPresencePayload + 1, payload: maxPresencePayload + 1, kind: sparse.Hole},
+		{size: 8192, payload: 8192, holes: []sparse.Extent{{Offset: 1, Size: 4095}}},
+		{size: 8192, payload: 8192, holes: []sparse.Extent{{Size: 4095}}},
+	} {
+		if _, err := makeWritePlan("disk", source); err == nil {
+			t.Fatal("invalid fixture accepted by ordinary writer")
+		}
+		source.runs = 0
+		if _, err := NewLogicalDigest(context.Background(), "disk", source, source.payload); !errors.Is(err, ErrInvalidDigest) {
+			t.Fatalf("unrepresentable presence accepted: %v", err)
+		}
+		if source.reads != 0 || (source.payload > maxPresencePayload && source.runs != 0) {
+			t.Fatal("invalid presence read content or traversed oversized layout")
+		}
+	}
+}
+
 func TestLogicalDigestNeverReadsDataToRepairMissingObservations(t *testing.T) {
 	ctx := context.Background()
 	for _, kind := range []sparse.RunKind{sparse.Hole, sparse.Zero, sparse.Data} {

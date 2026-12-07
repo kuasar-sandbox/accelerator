@@ -24,10 +24,12 @@ type LogicalDigest struct {
 
 func NewLogicalDigest(ctx context.Context, name string, source sparse.Source, payloadSize uint64) (*LogicalDigest, error) {
 	name = normalizeName(name)
-	if source == nil || name == "" || source.Size() > 1<<62 || payloadSize > source.Size() || source.Size()-payloadSize > maxMetadataTailSize {
+	if source == nil || name == "" || source.Size() > 1<<62 || payloadSize > source.Size() || payloadSize > maxPresencePayload || source.Size()-payloadSize > maxMetadataTailSize {
 		return nil, ErrInvalidDigest
 	}
-	var present []extent
+	// Logical presence has the ordinary writer's bitmap capacity. The stored
+	// sparse-map extent limit does not apply to omitted Zero/Hole intervals.
+	presence := make([]byte, (presencePages(payloadSize)+7)/8)
 	for offset := uint64(0); offset < source.Size(); {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -43,20 +45,20 @@ func NewLogicalDigest(ctx context.Context, name string, source sparse.Source, pa
 		if run.Kind() == sparse.Hole && end > payloadSize {
 			return nil, fmt.Errorf("%w: metadata tail contains a hole", ErrInvalidDigest)
 		}
-		if run.Kind() != sparse.Hole && offset < payloadSize {
+		if offset < payloadSize {
 			clipped := min(end, payloadSize)
-			if n := len(present); n > 0 && present[n-1].Offset+present[n-1].Size == int64(offset) {
-				present[n-1].Size += int64(clipped - offset)
-			} else {
-				if len(present) >= maxSparseExtents {
-					return nil, fmt.Errorf("%w: too many logical extents", ErrInvalidDigest)
+			if run.Kind() == sparse.Hole {
+				if offset%presencePage != 0 || (clipped != payloadSize && clipped%presencePage != 0) {
+					return nil, fmt.Errorf("%w: unaligned presence hole", ErrInvalidDigest)
 				}
-				present = append(present, extent{Offset: int64(offset), Size: int64(clipped - offset)})
+			} else {
+				setPresenceRange(presence, offset/presencePage, presencePages(clipped))
 			}
 		}
 		offset = end
 	}
-	return &LogicalDigest{source: source, name: name, size: source.Size(), payloadSize: payloadSize, payload: newPayloadHasher(payloadSize, present), tail: newTailHasher(source.Size() - payloadSize)}, nil
+	payload, _ := presencePayloadHasher(payloadSize, presence)
+	return &LogicalDigest{source: source, name: name, size: source.Size(), payloadSize: payloadSize, payload: payload, tail: newTailHasher(source.Size() - payloadSize)}, nil
 }
 
 // Observe accounts for bytes from one successful normal receive read. It does
