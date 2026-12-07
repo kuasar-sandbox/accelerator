@@ -28,10 +28,11 @@ type CodecOption interface {
 }
 
 type writeOptions struct {
-	codec        Codec
-	codecSet     bool
-	beforeCommit func(context.Context) error
-	indexMemory  uint64
+	codec         Codec
+	codecSet      bool
+	beforeCommit  func(context.Context) error
+	identityCheck func([32]byte) error
+	indexMemory   uint64
 }
 
 type indexMemoryOption uint64
@@ -50,6 +51,25 @@ func (o indexMemoryOption) applyWrite(dst *writeOptions) error {
 }
 
 type beforeCommitOption struct{ check func(context.Context) error }
+
+type identityCheckOption struct{ check func([32]byte) error }
+
+// WithIdentityCheck verifies the plaintext logical digest already computed by
+// the normal writer, before its digest marker and final trailer are emitted.
+// It performs no extra source read. Use this for an input identity constraint;
+// an error leaves incomplete output which the caller must discard. The digest
+// is independent of the destination codec's optional external HMAC mapping.
+func WithIdentityCheck(check func([32]byte) error) WriteOption {
+	return identityCheckOption{check: check}
+}
+
+func (o identityCheckOption) applyWrite(dst *writeOptions) error {
+	if o.check == nil || dst.identityCheck != nil {
+		return fmt.Errorf("%w: nil or duplicate identity check", ErrInvalidOption)
+	}
+	dst.identityCheck = o.check
+	return nil
+}
 
 // WithBeforeCommit runs check once after all source payload bytes have been
 // consumed, before the carrier digest marker, archive trailer, and final

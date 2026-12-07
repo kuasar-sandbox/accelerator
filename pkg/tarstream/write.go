@@ -58,7 +58,7 @@ func WriteTo(ctx context.Context, w io.Writer, name string, src sparse.Source, o
 		artifactWriter = records
 	}
 
-	plainDigest, err := emitPlan(ctx, artifactWriter, plan, src, opts.beforeCommit)
+	plainDigest, err := emitPlan(ctx, artifactWriter, plan, src, opts.beforeCommit, opts.identityCheck)
 	if err != nil {
 		return "", "", err
 	}
@@ -345,7 +345,7 @@ func makePayloadHeaders(name string, logical, stored, payloadSize int64, sparseE
 // emitPlan writes the planned canonical plaintext stream exactly once. The
 // destination may be the caller's plaintext writer or the encrypted record
 // writer. Data extents are read once; Zero extents are synthesized.
-func emitPlan(ctx context.Context, w io.Writer, plan *writePlan, src sparse.Source, beforeCommit func(context.Context) error) ([32]byte, error) {
+func emitPlan(ctx context.Context, w io.Writer, plan *writePlan, src sparse.Source, beforeCommit func(context.Context) error, identityCheck func([32]byte) error) ([32]byte, error) {
 	identity := newIdentityAccumulator(
 		uint64(plan.payloadSize), nil, plan.payloadPacked, plan.logical-plan.payloadSize, plan.presence, plan.extents,
 	)
@@ -372,6 +372,11 @@ func emitPlan(ctx context.Context, w io.Writer, plan *writePlan, src sparse.Sour
 		}
 	}
 	computed := identity.finish(plan.name, uint64(plan.logical), uint64(plan.payloadSize))
+	if identityCheck != nil {
+		if err := identityCheck(computed.digest); err != nil {
+			return [32]byte{}, fmt.Errorf("tarstream: %s: logical identity: %w", plan.name, err)
+		}
+	}
 	hexDigest := hex.EncodeToString(computed.digest[:])
 	marker := ustarBlock(rawHeader{
 		name:     DigestMarkerPrefix + hexDigest,
