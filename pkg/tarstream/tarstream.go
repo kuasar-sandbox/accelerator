@@ -93,6 +93,9 @@ func CarrierDigest(name string, src sparse.Source, options ...WriteOption) (stri
 	if opts.beforeCommit != nil {
 		return "", "", fmt.Errorf("%w: WithBeforeCommit requires WriteTo", ErrInvalidOption)
 	}
+	if opts.identityCheck != nil {
+		return "", "", fmt.Errorf("%w: WithIdentityCheck requires WriteTo", ErrInvalidOption)
+	}
 	provider, ok := src.(IdentityProvider)
 	if !ok {
 		return "", "", fmt.Errorf("tarstream: source carrier does not provide a digest")

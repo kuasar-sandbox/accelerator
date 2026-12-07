@@ -9,6 +9,7 @@ import (
 const (
 	RefSchemeManifest = "manifest"
 	RefSchemeFile     = "file"
+	RefSchemeLive     = "live"
 )
 
 // Ref is the canonical logical reference shared by manifest-backed and local
@@ -26,7 +27,9 @@ type Ref struct {
 	DigestScheme string
 	Digest       string
 	Location     string
-	Runtime      RuntimeIdentity
+	// Source is a receiver-local route for live references, never a service identity.
+	Source  string
+	Runtime RuntimeIdentity
 }
 
 // ParseRef parses one manifest or file reference. A manifest reference always
@@ -56,6 +59,8 @@ func ParseRef(raw string) (Ref, error) {
 func ParseBaseRef(raw string) (Ref, error) {
 	var ref Ref
 	switch {
+	case strings.HasPrefix(raw, RefSchemeLive+"://"):
+		return parseLiveRef(raw)
 	case strings.HasPrefix(raw, RefSchemeManifest+"://"):
 		key, err := ParseHexKey(strings.TrimPrefix(raw, RefSchemeManifest+"://"))
 		if err != nil {
@@ -124,7 +129,12 @@ func (r Ref) Validate() error {
 	if err := r.Runtime.Validate(); err != nil {
 		return err
 	}
+	if r.Scheme != RefSchemeLive && r.Source != "" {
+		return fmt.Errorf("ref: source qualifier requires live scheme")
+	}
 	switch r.Scheme {
+	case RefSchemeLive:
+		return r.validateLive()
 	case RefSchemeManifest:
 		if r.DigestScheme != "" || r.Digest != "" || r.Location != "" {
 			return fmt.Errorf("manifest ref: qualifiers are not allowed")
@@ -174,6 +184,9 @@ func (r Ref) String() string {
 	if r.Location != "" {
 		value += "@location:" + r.Location
 	}
+	if r.Source != "" {
+		value += "@source:" + r.Source
+	}
 	if !r.Runtime.IsZero() {
 		value += "@runtime:" + r.Runtime.Basename + ":digest:" + r.Runtime.Digest
 	}
@@ -189,7 +202,7 @@ func (r Ref) Base() Ref {
 
 // Portable reports whether the reference contains no node-local file path.
 func (r Ref) Portable() bool {
-	return r.Scheme == RefSchemeManifest || (r.Scheme == RefSchemeFile && r.Location != "")
+	return r.Scheme == RefSchemeManifest || r.Scheme == RefSchemeLive || (r.Scheme == RefSchemeFile && r.Location != "")
 }
 
 func validLocationName(name string) bool {
