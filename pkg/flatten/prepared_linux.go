@@ -32,6 +32,7 @@ type PreparedImage struct {
 	closeErr     error
 	work         string
 	plan         *erofsPlan
+	erofsFile    *os.File // owned by AgentFS streaming backend when plan == nil
 	source       sparse.Source
 	selection    *sourceSelection
 	writerMemory uint64
@@ -126,9 +127,124 @@ func prepareImage(ctx context.Context, in *ImageInput, opts Options, afterApply 
 	if in == nil {
 		return nil, fmt.Errorf("flatten: nil image input")
 	}
+	if opts.Backend == BackendAgentFS {
+		specs := make([]AgentFSLayerSpec, len(in.layers))
+		for i, l := range in.layers {
+			layerCopy := l
+			specs[i] = AgentFSLayerSpec{
+				Digest: l.Digest,
+				DiffID: l.DiffID,
+				Open:   l.Open,
+				Layer:  &layerCopy,
+				Limits: opts.LayerLimits,
+			}
+		}
+		return prepareAgentFSLayers(ctx, in.config, specs, opts, afterApply)
+	}
 	return prepareLayers(ctx, in.config, len(in.layers), opts, func(i int, root string) error {
 		return applyVerifiedLayer(ctx, in.layers[i], root, opts.LayerLimits)
 	}, afterApply)
+}
+
+func agentFSStreamOptionsFor(opts Options, casDir string) (AgentFSStreamOptions, error) {
+	so := AgentFSStreamOptions{CASDir: casDir}
+	switch opts.DedupMode {
+	case DedupHybrid16K:
+		so.HybridDedup = true
+		so.DedupUnitBytes = 16384
+	case DedupHybrid64K:
+		so.HybridDedup = true
+		so.DedupUnitBytes = 65536
+	case DedupParallel4K:
+		so.DedupUnitBytes = 4096
+	case DedupOff:
+		so.DedupUnitBytes = 0
+	default:
+		return AgentFSStreamOptions{}, fmt.Errorf("flatten: unsupported AgentFS dedup mode %q", opts.DedupMode)
+	}
+	return so, nil
+}
+
+func prepareAgentFSLayers(ctx context.Context, config []byte, layers []AgentFSLayerSpec, opts Options, afterApply func() error) (_ *PreparedImage, retErr error) {
+	cfg, err := image.ExtractRuntimeConfigFromJSON(config)
+	if err != nil {
+		return nil, err
+	}
+	limits, err := opts.PlanLimits.defaults()
+	if err != nil {
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	work, err := os.MkdirTemp(opts.TmpDir, "flatten-agentfs-*")
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if retErr != nil {
+			retErr = errors.Join(retErr, removeOwnedWork(work))
+		}
+	}()
+	casDir := opts.CASDir
+	if casDir == "" {
+		casDir = filepath.Join(work, "cas")
+	}
+	streamOpts, err := agentFSStreamOptionsFor(opts, casDir)
+	if err != nil {
+		return nil, err
+	}
+	cas, err := OpenAgentFSLayerCAS(casDir)
+	if err != nil {
+		return nil, err
+	}
+	erofsPath := filepath.Join(work, "image.erofs")
+	if opts.Progress != nil {
+		opts.Progress("build-erofs", 0, 0)
+	}
+	if _, err := FlattenStreamingEROFS(ctx, cas, layers, erofsPath, streamOpts); err != nil {
+		return nil, err
+	}
+	if afterApply != nil {
+		if err := afterApply(); err != nil {
+			return nil, err
+		}
+	}
+	f, err := os.Open(erofsPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if retErr != nil {
+			retErr = errors.Join(retErr, f.Close())
+		}
+	}()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	baseSrc, err := sparse.NewSource(f, uint64(st.Size()), nil)
+	if err != nil {
+		return nil, err
+	}
+	body, err := cfg.MarshalDeterministic()
+	if err != nil {
+		return nil, err
+	}
+	tail, err := tailzip.Encode([]tailzip.Entry{{Name: image.ConfigFileName, Body: body}})
+	if err != nil {
+		return nil, err
+	}
+	writerMemory := limits.IndexMemoryBytes / 4
+	if uint64(len(tail))*2+2<<20 > writerMemory {
+		return nil, fmt.Errorf("flatten: runtime config exceeds index budget")
+	}
+	writerMemory -= uint64(len(tail)) * 2
+	src, err := tailzip.Append(baseSrc, tail, tailzip.Options{})
+	if err != nil {
+		return nil, err
+	}
+	return &PreparedImage{work: work, erofsFile: f, source: src, writerMemory: writerMemory}, nil
 }
 
 func prepareLayers(ctx context.Context, config []byte, count int, opts Options, apply func(int, string) error, afterApply func() error) (_ *PreparedImage, retErr error) {
@@ -251,6 +367,9 @@ func (p *PreparedImage) begin(ctx context.Context) (context.Context, func(), err
 }
 
 func (p *PreparedImage) validate(ctx context.Context) error {
+	if p.plan == nil {
+		return ctx.Err()
+	}
 	if p.plan.current != nil {
 		err := p.plan.current.Close()
 		p.plan.current, p.plan.currentID, p.plan.dataValid = nil, 0, 0
@@ -327,7 +446,15 @@ func (p *PreparedImage) Close() error {
 		p.mu.Unlock()
 		p.writeMu.Lock()
 		defer p.writeMu.Unlock()
-		p.closeErr = errors.Join(p.plan.Close(), removeOwnedWork(p.work))
+		var closeErrs []error
+		if p.plan != nil {
+			closeErrs = append(closeErrs, p.plan.Close())
+		}
+		if p.erofsFile != nil {
+			closeErrs = append(closeErrs, p.erofsFile.Close())
+		}
+		closeErrs = append(closeErrs, removeOwnedWork(p.work))
+		p.closeErr = errors.Join(closeErrs...)
 	})
 	return p.closeErr
 }

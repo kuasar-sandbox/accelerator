@@ -37,6 +37,21 @@ func applyVerifiedLayer(ctx context.Context, in LayerInput, root string, limits 
 	return s.finish()
 }
 
+const layerMetadataReserve = 8 << 20
+
+// layerMetadataCharge estimates the cost of a normalized relative path,
+// its ancestors and PAX fields, including repeated entries.
+func layerMetadataCharge(name string, hdr *tar.Header) int64 {
+	charge := int64(2048 + len(name) + len(hdr.Linkname))
+	for p := name; p != "."; p = path.Dir(p) {
+		charge += int64(256 + 2*len(p))
+	}
+	for k, v := range hdr.PAXRecords {
+		charge += int64(256 + 2*len(k) + 2*len(v))
+	}
+	return charge
+}
+
 // unpackLayer is the UnpackLayer loop using umoci's public TarExtractor API.
 // Keeping the loop here permits accounting for its path table before each
 // UnpackEntry and checking xattrs that umoci can silently omit in a userns or on
@@ -49,10 +64,10 @@ func unpackLayer(ctx context.Context, r io.Reader, root string, budget int64) er
 	// asking for a header, rather than accounting only after allocation.
 	limited := budget != 0
 	if limited {
-		if budget < 8<<20 {
+		if budget < layerMetadataReserve {
 			return errors.New("flatten: layer metadata budget must be at least 8 MiB")
 		}
-		budget -= 8 << 20
+		budget -= layerMetadataReserve
 	}
 	te := layer.NewTarExtractor(&layer.UnpackOptions{OnDiskFormat: layer.DirRootfs{}})
 	tr := tar.NewReader(r)
@@ -75,16 +90,7 @@ func unpackLayer(ctx context.Context, r io.Reader, root string, budget int64) er
 			continue
 		}
 		if limited {
-			// Charge every entry and ancestor, including duplicates. This is a
-			// conservative bound on umoci's upperPaths and temporary path storage,
-			// without building another full path set in the adapter.
-			charge := int64(2048 + len(hdr.Name) + len(hdr.Linkname))
-			for p := path.Clean(hdr.Name); p != "."; p = path.Dir(p) {
-				charge += int64(256 + 2*len(p))
-			}
-			for k, v := range hdr.PAXRecords {
-				charge += int64(256 + 2*len(k) + 2*len(v))
-			}
+			charge := layerMetadataCharge(hdr.Name, hdr)
 			if charge > budget {
 				return errors.New("flatten: layer metadata budget exceeded")
 			}

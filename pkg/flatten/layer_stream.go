@@ -173,6 +173,13 @@ func openLayer(ctx context.Context, in LayerInput, limits LayerLimits) (_ *layer
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	return openLayerStream(ctx, in, limits, in.Size)
+}
+
+// openLayerStream also supports blob openers without a full descriptor.
+// Only these internal callers can omit the stored size (-1) or decoded digest.
+// Public LayerInput values must pass validate before reaching this point.
+func openLayerStream(ctx context.Context, in LayerInput, limits LayerLimits, storedLimit int64) (_ *layerStream, err error) {
 	body, err := in.Open(ctx)
 	if err != nil {
 		if body != nil {
@@ -193,7 +200,7 @@ func openLayer(ctx context.Context, in LayerInput, limits LayerLimits) (_ *layer
 			err = errors.Join(err, s.Close())
 		}
 	}()
-	s.compressed = &checkedReader{ctx: ctx, r: body, h: sha256.New(), limit: in.Size, label: "compressed layer"}
+	s.compressed = &checkedReader{ctx: ctx, r: body, h: sha256.New(), limit: storedLimit, label: "compressed layer"}
 	// Detect through the stored-byte checker so the sniffed prefix is counted
 	// and hashed exactly once. MediaType identifies a supported layer format;
 	// the bytes determine its actual compression, shared with Pull and archives.
@@ -245,14 +252,16 @@ func (s *layerStream) finish() (err error) {
 	if _, err = io.Copy(io.Discard, s.compressed); err != nil {
 		return err
 	}
-	if s.compressed.n != s.in.Size {
+	if s.in.Size >= 0 && s.compressed.n != s.in.Size {
 		return fmt.Errorf("flatten: compressed layer size %d, want %d", s.compressed.n, s.in.Size)
 	}
 	if err = s.compressed.verify(s.in.Digest); err != nil {
 		return err
 	}
-	if err = s.decoded.verify(s.in.DiffID); err != nil {
-		return err
+	if s.in.DiffID != "" {
+		if err = s.decoded.verify(s.in.DiffID); err != nil {
+			return err
+		}
 	}
 	s.verified = true
 	return nil

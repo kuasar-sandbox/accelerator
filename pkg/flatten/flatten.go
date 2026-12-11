@@ -18,6 +18,31 @@ type dockerManifestEntry struct {
 	Layers   []string `json:"Layers"`
 }
 
+// FlattenBackend selects the image flattening engine.
+type FlattenBackend string
+
+const (
+	// BackendNative (zero value) preserves the historic POSIX-unpack planner.
+	BackendNative FlattenBackend = ""
+	// BackendAgentFS enables the zero-POSIX-unpack AgentFS layer CAS + streaming EROFS engine.
+	BackendAgentFS FlattenBackend = "agentfs"
+)
+
+// AgentFSDedupMode selects the intra-image deduplication strategy when Backend == BackendAgentFS.
+type AgentFSDedupMode string
+
+const (
+	// DedupHybrid16K (default for BackendAgentFS): O(1) whole-file dedup via precomputed FileSHA256
+	// for all files, plus 1 MiB batched 8-worker parallel 16 KiB block dedup for missed large files.
+	DedupHybrid16K AgentFSDedupMode = ""
+	// DedupHybrid64K uses a 64 KiB parallel stride for missed large files.
+	DedupHybrid64K AgentFSDedupMode = "hybrid-64k"
+	// DedupParallel4K runs 1 MiB batched 8-worker parallel 4 KiB block dedup across all files.
+	DedupParallel4K AgentFSDedupMode = "4k"
+	// DedupOff disables intra-image block dedup.
+	DedupOff AgentFSDedupMode = "off"
+)
+
 // Options tweaks Flatten's environment. Zero value reproduces the
 // historic behaviour (temp dir under $TMPDIR or /tmp).
 type Options struct {
@@ -29,6 +54,14 @@ type Options struct {
 	// Useful when /tmp is small and images are large. Empty → default
 	// (os.MkdirTemp("", ...) which respects $TMPDIR).
 	TmpDir string
+
+	// Backend selects the flattening engine. Zero value uses BackendNative.
+	Backend FlattenBackend
+	// CASDir, when non-empty and Backend == BackendAgentFS, enables a persistent
+	// cross-image AgentFSLayerCAS at this directory. Empty uses an ephemeral per-run CAS.
+	CASDir string
+	// DedupMode selects the AgentFS deduplication strategy (default DedupHybrid16K).
+	DedupMode AgentFSDedupMode
 
 	// Progress, if non-nil, receives coarse stage notifications during a
 	// flatten so a caller (the CLI) can render progress; the library stays

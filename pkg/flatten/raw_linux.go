@@ -48,6 +48,19 @@ func prepareSource(ctx context.Context, src Source, opts Options) (*PreparedImag
 			return nil, fmt.Errorf("flatten: nil layer opener %d", i)
 		}
 	}
+	if opts.Backend == BackendAgentFS {
+		specs := make([]AgentFSLayerSpec, len(layers))
+		for i, open := range layers {
+			openFn := open
+			specs[i] = AgentFSLayerSpec{
+				Digest: diffIDs[i],
+				DiffID: diffIDs[i],
+				Open:   func(context.Context) (io.ReadCloser, error) { return openFn() },
+				Limits: opts.LayerLimits,
+			}
+		}
+		return prepareAgentFSLayers(ctx, config, specs, opts, nil)
+	}
 	return prepareLayers(ctx, config, len(layers), opts, func(i int, root string) error {
 		return applySourceLayer(ctx, layers[i], diffIDs[i], root, opts.LayerLimits)
 	}, nil)
