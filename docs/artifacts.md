@@ -294,6 +294,8 @@ New canonical plaintext tarstreams contain a presence entry, the payload, a `.ku
 
 A complete carrier, or a derived source replacing only its dense metadata tail, can report identity through `CarrierDigest` without first encoding the payload into `io.Discard`. Without a codec, the public identity is `digest:<plainDigest>`. A derived dense metadata tail is limited to **64 MiB**; readers and writers share this limit and reject oversized declarations before hashing. Payload PAX/ustar transport metadata, including mode, ownership and timestamps, uses fixed canonical encoding and cannot change while retaining the same identity.
 
+For a trusted immutable source, a content provider can use `tarstream.Prepare` to bind the entry name, payload boundary and identity to that view. A complete declaration needs no data reads. A payload commitment alone needs only the dense tail. Without a commitment the provider measures the view once, without encoding it. Keep the view open and unchanged through the last write. Use the same codec for `Prepared.CarrierDigest` and `Prepared.Plan`. The plan exposes the exact encoded size via `PreparedWrite.Size`. Its `WriteTo` emits the declared marker without hashing the payload again. This does not verify the declaration against the bytes. Use the ordinary `tarstream.WriteTo` for measured identity or `WithIdentityCheck`.
+
 With a customer-key-backed codec, the complete structure is encoded as encrypted tarstream v1. Its public identity is exactly:
 
 ```text
