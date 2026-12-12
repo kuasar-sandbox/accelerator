@@ -389,6 +389,8 @@ writer和reader使用同一边界并在hash前拒绝超限声明。Payload的PAX
 customer-key-backed codec时,完整结构进入
 encrypted tarstream v1,对外 identity 固定为:
 
+内容提供方可用 `tarstream.Prepare` 将条目名、正文边界和摘要绑定到可信的只读视图。完整声明无需读取内容。只有正文摘要时仅读取元数据尾部，缺少正文摘要时由提供方测量一次，无需预编码。所有写入结束前须保持视图打开且内容不变。`Prepared.CarrierDigest` 和 `Prepared.Plan` 应使用同一 codec。`PreparedWrite.Size` 返回准确的编码长度，`PreparedWrite.WriteTo` 直接写入声明的标记，不再对正文求摘要。写出成功不能证明声明与实际内容一致。需要实测摘要或使用 `WithIdentityCheck` 时，调用普通的 `tarstream.WriteTo`。
+
 ```text
 hmac = HMAC-SHA256(customerKey, plainDigestRaw32Bytes)
 ```

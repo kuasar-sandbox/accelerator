@@ -43,32 +43,55 @@ func WriteTo(ctx context.Context, w io.Writer, name string, src sparse.Source, o
 		return "", "", err
 	}
 
-	var artifactWriter io.Writer = w
-	var records *recordWriter
-	if opts.codec != nil {
-		header, err := makeEnvelopeHeader(plan)
-		if err != nil {
-			return "", "", err
-		}
-		prefix, plainHeader, recordCodec, err := writeEncryptedHeader(w, opts.codec, header)
-		if err != nil {
-			return "", "", err
-		}
-		records = newRecordWriter(w, recordCodec, prefix, plainHeader, header)
-		artifactWriter = records
-	}
-
-	plainDigest, err := emitPlan(ctx, artifactWriter, plan, src, opts.beforeCommit, opts.identityCheck)
+	output, err := plan.output(opts)
 	if err != nil {
 		return "", "", err
 	}
-	if records != nil {
-		if err := records.Close(); err != nil {
-			return "", "", err
-		}
+	plainDigest, err := output.write(ctx, w, src, nil)
+	if err != nil {
+		return "", "", err
 	}
 	scheme, external := externalDigest(opts.codec, plainDigest)
 	return scheme, hex.EncodeToString(external[:]), nil
+}
+
+type outputPlan struct {
+	plan   *writePlan
+	opts   writeOptions
+	header envelopeHeader
+	size   int64
+}
+
+func (p *writePlan) output(opts writeOptions) (outputPlan, error) {
+	out := outputPlan{plan: p, opts: opts, size: p.plaintextSize}
+	if opts.codec != nil {
+		header, err := makeEnvelopeHeader(p)
+		if err != nil {
+			return outputPlan{}, err
+		}
+		out.header = header
+		out.size, err = header.physicalSize()
+		if err != nil {
+			return outputPlan{}, err
+		}
+	}
+	return out, nil
+}
+
+func (o *outputPlan) write(ctx context.Context, w io.Writer, src sparse.Source, declared *carrierIdentity) ([32]byte, error) {
+	if o.opts.codec == nil {
+		return emitPlan(ctx, w, o.plan, src, o.opts, declared)
+	}
+	prefix, plainHeader, recordCodec, err := writeEncryptedHeader(w, o.opts.codec, o.header)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	records := newRecordWriter(w, recordCodec, prefix, plainHeader, o.header)
+	digest, err := emitPlan(ctx, records, o.plan, src, o.opts, declared)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return digest, records.Close()
 }
 
 type writePlan struct {
@@ -342,27 +365,45 @@ func makePayloadHeaders(name string, logical, stored, payloadSize int64, sparseE
 	}
 }
 
-// emitPlan writes the planned canonical plaintext stream exactly once. The
-// destination may be the caller's plaintext writer or the encrypted record
-// writer. Data extents are read once; Zero extents are synthesized.
-func emitPlan(ctx context.Context, w io.Writer, plan *writePlan, src sparse.Source, beforeCommit func(context.Context) error, identityCheck func([32]byte) error) ([32]byte, error) {
-	identity := newIdentityAccumulator(
-		uint64(plan.payloadSize), nil, plan.payloadPacked, plan.logical-plan.payloadSize, plan.presence, plan.extents,
+func (p *writePlan) accumulator() *identityAccumulator {
+	return newIdentityAccumulator(
+		uint64(p.payloadSize), nil, p.payloadPacked, p.logical-p.payloadSize, p.presence, p.extents,
 	)
+}
+
+func (p *writePlan) copyPayload(ctx context.Context, w io.Writer, src sparse.Source) error {
+	if len(p.extents) == 0 {
+		return nil
+	}
+	buf := make([]byte, copyBufSize)
+	for _, e := range p.extents {
+		if err := copyExtent(ctx, w, src, e, p.name, buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// emitPlan writes one canonical plaintext stream. Only a pinned PreparedWrite
+// may supply a declaration. The ordinary writer always measures the bytes.
+func emitPlan(ctx context.Context, w io.Writer, plan *writePlan, src sparse.Source, opts writeOptions, declared *carrierIdentity) ([32]byte, error) {
 	if err := plan.writePrefix(w); err != nil {
 		return [32]byte{}, err
 	}
-	payloadWriter := io.MultiWriter(w, identity)
-	if len(plan.extents) > 0 {
-		buf := make([]byte, copyBufSize)
-		for _, e := range plan.extents {
-			if err := copyExtent(ctx, payloadWriter, src, e, plan.name, buf); err != nil {
-				return [32]byte{}, err
-			}
-		}
+	payloadWriter := w
+	var identity *identityAccumulator
+	if declared == nil {
+		identity = plan.accumulator()
+		payloadWriter = io.MultiWriter(w, identity)
 	}
-	if beforeCommit != nil {
-		if err := beforeCommit(ctx); err != nil {
+	if err := plan.copyPayload(ctx, payloadWriter, src); err != nil {
+		return [32]byte{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return [32]byte{}, err
+	}
+	if opts.beforeCommit != nil {
+		if err := opts.beforeCommit(ctx); err != nil {
 			return [32]byte{}, fmt.Errorf("tarstream: %s: before commit: %w", plan.name, err)
 		}
 	}
@@ -371,10 +412,15 @@ func emitPlan(ctx context.Context, w io.Writer, plan *writePlan, src sparse.Sour
 			return [32]byte{}, err
 		}
 	}
-	computed := identity.finish(plan.name, uint64(plan.logical), uint64(plan.payloadSize))
-	if identityCheck != nil {
-		if err := identityCheck(computed.digest); err != nil {
-			return [32]byte{}, fmt.Errorf("tarstream: %s: logical identity: %w", plan.name, err)
+	var computed carrierIdentity
+	if declared != nil {
+		computed = *declared
+	} else {
+		computed = identity.finish(plan.name, uint64(plan.logical), uint64(plan.payloadSize))
+		if opts.identityCheck != nil {
+			if err := opts.identityCheck(computed.digest); err != nil {
+				return [32]byte{}, fmt.Errorf("tarstream: %s: logical identity: %w", plan.name, err)
+			}
 		}
 	}
 	hexDigest := hex.EncodeToString(computed.digest[:])
@@ -430,6 +476,9 @@ func copyExtent(ctx context.Context, w io.Writer, src sparse.Source, e extent, n
 			return fmt.Errorf("%s: hole @ %d inside a data extent (inconsistent RunAt)", name, off)
 		}
 		for off < runEnd {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			n := len(buf)
 			if rest := runEnd - off; rest < uint64(n) {
 				n = int(rest)
