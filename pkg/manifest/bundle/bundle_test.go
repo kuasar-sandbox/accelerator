@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/cache"
@@ -1119,5 +1120,45 @@ func TestCopySessionScopesVerificationToOneReader(t *testing.T) {
 	}
 	if err := w.Finalize(fixture.root); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type copySessionOutput struct{ err error }
+
+func (w *copySessionOutput) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	return len(p), nil
+}
+
+func TestCopySessionCacheHitChecksWriter(t *testing.T) {
+	fixture := newTestFixture(t, "G1")
+	defer fixture.reader.Close()
+	for _, finalize := range []bool{false, true} {
+		output := &copySessionOutput{}
+		w, err := NewWriter(output, fixture.admission, WriterOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := w.NewCopySession()
+		if err := s.CopyManifest(t.Context(), fixture.root, fixture.reader); err != nil {
+			t.Fatal(err)
+		}
+		var want error = ErrClosed
+		if finalize {
+			if err := w.Finalize(fixture.root); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			want = syscall.ENOSPC
+			output.err = want
+			if err := s.CopyManifest(t.Context(), fixture.other, fixture.reader); !errors.Is(err, want) {
+				t.Fatalf("second manifest error = %v, want %v", err, want)
+			}
+		}
+		if err := s.CopyManifest(t.Context(), fixture.root, fixture.reader); !errors.Is(err, want) {
+			t.Fatalf("cached manifest error = %v, want %v", err, want)
+		}
 	}
 }

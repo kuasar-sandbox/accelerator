@@ -38,7 +38,8 @@ func (s *CopySession) CopyManifest(ctx context.Context, key store.ContentKey, so
 		members = &copiedMembers{manifests: make(map[store.ContentKey]struct{}), chunks: make(map[store.ContentKey]struct{})}
 	}
 	if _, ok := members.manifests[key]; ok {
-		return nil
+		_, err := s.writer.AdmitWrite(ctx)
+		return err
 	}
 	if err := s.writer.copyFromBundle(ctx, key, source, members.chunks); err != nil {
 		return err

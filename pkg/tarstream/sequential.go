@@ -234,7 +234,7 @@ func openSequentialPlaintext(r io.Reader, options readOptions) (io.Reader, *enve
 	return newRecordSeqReader(r, recordCodec, prefix, plainHeader, geometry), &geometry, nil
 }
 
-func sourceFromSequential(r io.Reader, name string, options readOptions) (sparse.Source, string, error) {
+func sourceFromSequential(ctx context.Context, r io.Reader, name string, options readOptions) (sparse.Source, string, error) {
 	plaintext, geometry, err := openSequentialPlaintext(r, options)
 	if err != nil {
 		return nil, "", err
@@ -268,7 +268,7 @@ func sourceFromSequential(r io.Reader, name string, options readOptions) (sparse
 		return nil, "", fmt.Errorf("%w: metadata tail size %d exceeds %d", ErrInvalidCanonicalTarstream, tailSize, maxMetadataTailSize)
 	}
 	identity := newIdentityAccumulator(
-		context.Background(), uint64(view.meta.payloadSize), payloadExtents, payloadPacked, view.meta.logical-view.meta.payloadSize, view.meta.presence, view.meta.extents,
+		ctx, uint64(view.meta.payloadSize), payloadExtents, payloadPacked, view.meta.logical-view.meta.payloadSize, view.meta.presence, view.meta.extents,
 	)
 	view.src = io.TeeReader(view.src, identity)
 	verifier := &sequentialVerifier{reader: tracked, meta: &view.meta, options: options, identity: identity, encrypted: geometry != nil}

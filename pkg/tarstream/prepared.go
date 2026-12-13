@@ -47,7 +47,9 @@ func Prepare(ctx context.Context, name string, src sparse.Source, indexMemory ui
 		p.id.digest, known = provider.TarStreamDigest(name)
 	}
 	boundary := p.id.payloadSize
-	if boundary > p.size || boundary > maxPresencePayload || p.size-boundary > maxMetadataTailSize {
+	// A verified legacy carrier can exceed the current presence writer limit.
+	// Keep it eligible for reuse. Plan still checks whether it can be written.
+	if boundary > p.size || p.size-boundary > maxMetadataTailSize || (boundary > maxPresencePayload && !(committed && known)) {
 		return nil, ErrInvalidDigest
 	}
 	switch {

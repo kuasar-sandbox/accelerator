@@ -76,11 +76,21 @@ func ReadSeekFrom(rs io.ReadSeeker, name string) (ReadSeeker, error) {
 // trailing Zero/Hole region. With no Data this validation completes at open.
 // The entry's name is returned alongside.
 func SourceFrom(r io.Reader, name string, options ...ReadOption) (sparse.Source, string, error) {
+	return SourceFromContext(context.Background(), r, name, options...)
+}
+
+// SourceFromContext is SourceFrom with a context for sequential verification,
+// including hashing explicit zeros without stored data. Keep ctx valid until
+// the source is consumed.
+func SourceFromContext(ctx context.Context, r io.Reader, name string, options ...ReadOption) (sparse.Source, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
 	opts, err := parseReadOptions(options)
 	if err != nil {
 		return nil, "", err
 	}
-	return sourceFromSequential(r, name, opts)
+	return sourceFromSequential(ctx, r, name, opts)
 }
 
 // ReadSeekFromIndex is ReadSeekFrom addressing the entry by ordinal

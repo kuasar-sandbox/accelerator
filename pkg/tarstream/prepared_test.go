@@ -334,3 +334,27 @@ func TestPreparedRebindingKeepsOriginalSizeGuard(t *testing.T) {
 		}
 	}
 }
+
+type cancelOnFirstRead struct {
+	io.Reader
+	cancel context.CancelFunc
+}
+
+func (r cancelOnFirstRead) Read(p []byte) (int, error) {
+	r.cancel()
+	return r.Reader.Read(p)
+}
+
+func TestSequentialCancellationOnOmittedZeros(t *testing.T) {
+	src := &commitSource{kind: sparse.Zero, size: 256 << 10}
+	var wire bytes.Buffer
+	if _, _, err := WriteTo(t.Context(), &wire, "disk", src); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, _, err := SourceFromContext(ctx, cancelOnFirstRead{&wire, cancel}, "disk")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("verification of all-Zero payload returned %v", err)
+	}
+}
