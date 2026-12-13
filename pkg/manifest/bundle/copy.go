@@ -11,17 +11,59 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 )
 
+// CopySession verifies each immutable Bundle member once per Reader while assembling one output.
+// Keep the source Readers open and unchanged for the lifetime of the session.
+type CopySession struct {
+	writer  *Writer
+	readers map[*Reader]*copiedMembers
+}
+
+type copiedMembers struct {
+	manifests map[store.ContentKey]struct{}
+	chunks    map[store.ContentKey]struct{}
+}
+
+// NewCopySession starts with no previously verified source members.
+func (w *Writer) NewCopySession() *CopySession {
+	return &CopySession{writer: w, readers: make(map[*Reader]*copiedMembers)}
+}
+
+// CopyManifest copies one complete physical closure with this session's verification history.
+func (s *CopySession) CopyManifest(ctx context.Context, key store.ContentKey, source *Reader) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	members := s.readers[source]
+	if members == nil {
+		members = &copiedMembers{manifests: make(map[store.ContentKey]struct{}), chunks: make(map[store.ContentKey]struct{})}
+	}
+	if _, ok := members.manifests[key]; ok {
+		_, err := s.writer.AdmitWrite(ctx)
+		return err
+	}
+	if err := s.writer.copyFromBundle(ctx, key, source, members.chunks); err != nil {
+		return err
+	}
+	members.manifests[key] = struct{}{}
+	s.readers[source] = members
+	return nil
+}
+
 // CopyManifestFromBundle copies one exact complete layer when the recorded
 // source and destination write admissions match. The authenticated Manifest key
 // table preserves the actual Chunk keys, including any writer-side extra salt.
 func (w *Writer) CopyManifestFromBundle(ctx context.Context, key store.ContentKey, source *Reader) error {
+	return w.copyFromBundle(ctx, key, source, make(map[store.ContentKey]struct{}))
+}
+
+func (w *Writer) copyFromBundle(ctx context.Context, key store.ContentKey, source *Reader, seen map[store.ContentKey]struct{}) error {
 	if source == nil {
 		return fmt.Errorf("manifest bundle: source Bundle is required")
 	}
 	if source.Admission() != w.admission {
 		return fmt.Errorf("manifest bundle: cannot copy objects across different admissions")
 	}
-	return w.CopyManifest(ctx, key, source.Getter())
+	return w.copyManifest(ctx, key, source.Getter(), seen)
 }
 
 // CopyManifest copies exact physical bytes from a caller-owned Bundle-only or
@@ -29,6 +71,10 @@ func (w *Writer) CopyManifestFromBundle(ctx context.Context, key store.ContentKe
 // closure. Source/target write-admission compatibility is established by the
 // caller (or by CopyManifestFromBundle).
 func (w *Writer) CopyManifest(ctx context.Context, key store.ContentKey, source cache.Getter) error {
+	return w.copyManifest(ctx, key, source, make(map[store.ContentKey]struct{}))
+}
+
+func (w *Writer) copyManifest(ctx context.Context, key store.ContentKey, source cache.Getter, seen map[store.ContentKey]struct{}) error {
 	if source == nil {
 		return fmt.Errorf("manifest bundle: copy source Getter is required")
 	}
@@ -42,7 +88,6 @@ func (w *Writer) CopyManifest(ctx context.Context, key store.ContentKey, source 
 		manifestBlob.Release()
 		return fmt.Errorf("manifest bundle: copied Manifest %s parse: %w", hex.EncodeToString(key[:]), err)
 	}
-	seen := make(map[store.ContentKey]struct{})
 	for _, entry := range manifest.Entries {
 		if entry.IsZero {
 			continue
@@ -51,7 +96,6 @@ func (w *Writer) CopyManifest(ctx context.Context, key store.ContentKey, source 
 		if _, ok := seen[chunkKey]; ok {
 			continue
 		}
-		seen[chunkKey] = struct{}{}
 		chunkBlob, err := getVerified(ctx, source, store.PartitionChunk, chunkKey)
 		if err != nil {
 			manifestBlob.Release()
@@ -63,6 +107,7 @@ func (w *Writer) CopyManifest(ctx context.Context, key store.ContentKey, source 
 			manifestBlob.Release()
 			return putErr
 		}
+		seen[chunkKey] = struct{}{}
 	}
 	_, err = w.Put(ctx, w.admission, store.PartitionManifest, key, manifestData)
 	manifestBlob.Release()

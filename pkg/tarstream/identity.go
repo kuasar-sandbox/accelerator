@@ -1,6 +1,7 @@
 package tarstream
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"hash"
@@ -98,6 +99,7 @@ func prefixExtents(extents []extent, boundary, total int64) ([]extent, int64, bo
 }
 
 type identityAccumulator struct {
+	ctx              context.Context
 	payload          hash.Hash
 	tail             hash.Hash
 	payloadRemaining int64
@@ -108,8 +110,9 @@ type identityAccumulator struct {
 	logical          uint64
 }
 
-func newIdentityAccumulator(payloadSize uint64, payloadExtents []extent, payloadPacked, tailSize int64, presence []byte, storedExtents []extent) *identityAccumulator {
+func newIdentityAccumulator(ctx context.Context, payloadSize uint64, payloadExtents []extent, payloadPacked, tailSize int64, presence []byte, storedExtents []extent) *identityAccumulator {
 	a := &identityAccumulator{
+		ctx:              ctx,
 		tail:             newTailHasher(uint64(tailSize)),
 		payloadRemaining: payloadPacked,
 		presence:         presence, payloadSize: payloadSize, extents: storedExtents,
@@ -133,7 +136,9 @@ func (a *identityAccumulator) Write(data []byte) (int, error) {
 		}
 		e := a.extents[a.extentIndex]
 		if a.logical < uint64(e.Offset) {
-			a.writeOmittedZeros(a.logical, uint64(e.Offset))
+			if err := a.writeOmittedZeros(a.logical, uint64(e.Offset)); err != nil {
+				return original - len(data), err
+			}
 			a.logical = uint64(e.Offset)
 		}
 		n := min(len(data), int(uint64(e.Offset+e.Size)-a.logical))
@@ -149,13 +154,16 @@ func (a *identityAccumulator) Write(data []byte) (int, error) {
 
 var identityZeros [32 << 10]byte
 
-func (a *identityAccumulator) writeOmittedZeros(start, end uint64) {
+func (a *identityAccumulator) writeOmittedZeros(start, end uint64) error {
 	end = min(end, a.payloadSize)
 	for start < end {
 		page := start / presencePage
 		next := min(end, presenceRunEnd(a.presence, page, (end+presencePage-1)/presencePage)*presencePage)
 		if presenceBit(a.presence, page) {
 			for n := next - start; n > 0; {
+				if err := a.ctx.Err(); err != nil {
+					return err
+				}
 				count := min(n, uint64(len(identityZeros)))
 				a.writeLogical(identityZeros[:count])
 				n -= count
@@ -163,6 +171,7 @@ func (a *identityAccumulator) writeOmittedZeros(start, end uint64) {
 		}
 		start = next
 	}
+	return nil
 }
 
 func (a *identityAccumulator) writeLogical(data []byte) (int, error) {
@@ -179,9 +188,11 @@ func (a *identityAccumulator) writeLogical(data []byte) (int, error) {
 	return original, nil
 }
 
-func (a *identityAccumulator) finish(name string, totalSize, payloadSize uint64) carrierIdentity {
+func (a *identityAccumulator) finish(name string, totalSize, payloadSize uint64) (carrierIdentity, error) {
 	if a.presence != nil && a.logical < a.payloadSize {
-		a.writeOmittedZeros(a.logical, a.payloadSize)
+		if err := a.writeOmittedZeros(a.logical, a.payloadSize); err != nil {
+			return carrierIdentity{}, err
+		}
 		a.logical = a.payloadSize
 	}
 	var payload, tail [32]byte
@@ -191,5 +202,5 @@ func (a *identityAccumulator) finish(name string, totalSize, payloadSize uint64)
 		digest:      composeDigest(name, totalSize, payloadSize, payload, tail),
 		payload:     payload,
 		payloadSize: payloadSize,
-	}
+	}, nil
 }

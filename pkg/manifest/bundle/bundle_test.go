@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/cache"
@@ -1075,4 +1076,89 @@ func FuzzReader(f *testing.F) {
 			_ = reader.Close()
 		}
 	})
+}
+
+func TestCopySessionScopesVerificationToOneReader(t *testing.T) {
+	fixture := newTestFixture(t, "G1")
+	defer fixture.reader.Close()
+	counter := &payloadCountingReaderAt{inner: bytes.NewReader(fixture.data), ranges: []byteRange{{0, int64(len(fixture.data))}}}
+	open := func() *Reader {
+		r, err := NewReader(counter, int64(len(fixture.data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = r.Close() })
+		return r
+	}
+	first, second := open(), open()
+	var output bytes.Buffer
+	w, err := NewWriter(&output, fixture.admission, WriterOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := w.NewCopySession()
+	for _, source := range []*Reader{first, second} {
+		before := counter.reads.Load()
+		if err := session.CopyManifest(t.Context(), fixture.root, source); err != nil {
+			t.Fatal(err)
+		}
+		verified := counter.reads.Load()
+		if verified == before {
+			t.Fatal("new Reader was not verified")
+		}
+		if err := session.CopyManifest(t.Context(), fixture.root, source); err != nil {
+			t.Fatal(err)
+		}
+		if counter.reads.Load() != verified {
+			t.Fatal("repeated selection reread the same Reader")
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := session.CopyManifest(ctx, fixture.root, first); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cached selection cancellation: %v", err)
+	}
+	if err := w.Finalize(fixture.root); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type copySessionOutput struct{ err error }
+
+func (w *copySessionOutput) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	return len(p), nil
+}
+
+func TestCopySessionCacheHitChecksWriter(t *testing.T) {
+	fixture := newTestFixture(t, "G1")
+	defer fixture.reader.Close()
+	for _, finalize := range []bool{false, true} {
+		output := &copySessionOutput{}
+		w, err := NewWriter(output, fixture.admission, WriterOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := w.NewCopySession()
+		if err := s.CopyManifest(t.Context(), fixture.root, fixture.reader); err != nil {
+			t.Fatal(err)
+		}
+		var want error = ErrClosed
+		if finalize {
+			if err := w.Finalize(fixture.root); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			want = syscall.ENOSPC
+			output.err = want
+			if err := s.CopyManifest(t.Context(), fixture.other, fixture.reader); !errors.Is(err, want) {
+				t.Fatalf("second manifest error = %v, want %v", err, want)
+			}
+		}
+		if err := s.CopyManifest(t.Context(), fixture.root, fixture.reader); !errors.Is(err, want) {
+			t.Fatalf("cached manifest error = %v, want %v", err, want)
+		}
+	}
 }

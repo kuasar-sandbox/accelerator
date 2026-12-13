@@ -294,6 +294,8 @@ New canonical plaintext tarstreams contain a presence entry, the payload, a `.ku
 
 A complete carrier, or a derived source replacing only its dense metadata tail, can report identity through `CarrierDigest` without first encoding the payload into `io.Discard`. Without a codec, the public identity is `digest:<plainDigest>`. A derived dense metadata tail is limited to **64 MiB**; readers and writers share this limit and reject oversized declarations before hashing. Payload PAX/ustar transport metadata, including mode, ownership and timestamps, uses fixed canonical encoding and cannot change while retaining the same identity.
 
+For a trusted immutable source, a content provider can use `tarstream.Prepare` to bind the entry name, payload boundary and identity to that view. A complete declaration needs no data reads. A payload commitment alone needs only the dense tail. Without a commitment the provider measures the view once, without encoding it. Keep the view open and unchanged through the last write. Use the same codec for `Prepared.CarrierDigest` and `Prepared.Plan`. The plan exposes the exact encoded size via `PreparedWrite.Size`. Its `WriteTo` emits the declared marker without hashing the payload again. This does not verify the declaration against the bytes. Use the ordinary `tarstream.WriteTo` for measured identity or `WithIdentityCheck`.
+
 With a customer-key-backed codec, the complete structure is encoded as encrypted tarstream v1. Its public identity is exactly:
 
 ```text
@@ -413,6 +415,8 @@ measurements do not imply constant-time identity or a disk-I/O throughput claim.
 The programmatic API in `accelerator/pkg/tarstream` includes `WriteTo` (any `sparse.Source`, returning the digest computed during writing), `ReadFrom` / `ReadSeekFrom` (plaintext logical views, with holes reading as zeros and seekable access without extraction), `SourceFrom` (open a stream as a `sparse.Source` for manifest ingest and other consumers), and `SourceAt` (random access; complete platform artifacts expose their marker through optional `Digester`). The logical-view readers do not accept a codec or expected digest and do not provide full artifact validation; use complete `SourceFrom` consumption for that boundary. This repository and downstream repositories can import it.
 
 ## Multi-Manifest Bundle carrier
+
+When assembling one Bundle from immutable local Readers, use `Writer.NewCopySession` and pass each selected Manifest to `CopySession.CopyManifest` in layer order. A session verifies a shared Chunk once per Reader, including when different Manifests reference it. Keep the Readers open through the copy. Each new session verifies its own inputs.
 
 Local Manifest snapshots use a standard ZIP container with ZIP64 support and a **mandatory tail index**. The current profile requires `bundle/index` directly: no legacy-format probing, unindexed compatibility or Central Directory fallback.
 

@@ -389,6 +389,8 @@ writer和reader使用同一边界并在hash前拒绝超限声明。Payload的PAX
 customer-key-backed codec时,完整结构进入
 encrypted tarstream v1,对外 identity 固定为:
 
+内容提供方可用 `tarstream.Prepare` 将条目名、正文边界和摘要绑定到可信的只读视图。完整声明无需读取内容。只有正文摘要时仅读取元数据尾部，缺少正文摘要时由提供方测量一次，无需预编码。所有写入结束前须保持视图打开且内容不变。`Prepared.CarrierDigest` 和 `Prepared.Plan` 应使用同一 codec。`PreparedWrite.Size` 返回准确的编码长度，`PreparedWrite.WriteTo` 直接写入声明的标记，不再对正文求摘要。写出成功不能证明声明与实际内容一致。需要实测摘要或使用 `WithIdentityCheck` 时，调用普通的 `tarstream.WriteTo`。
+
 ```text
 hmac = HMAC-SHA256(customerKey, plainDigestRaw32Bytes)
 ```
@@ -513,6 +515,8 @@ Zero 为字面 Data 规避上限。测试及性能结果须区分索引预算、
 应使用完整的 `SourceFrom` 消费。本仓与各下游仓均可 import。
 
 ## 多 Manifest Bundle 载体
+
+从不可变的本地 Reader 组装一个 Bundle 时，调用 `Writer.NewCopySession`，再按层序将选中的 Manifest 传给 `CopySession.CopyManifest`。同一个 Reader 中被多个 Manifest 引用的 Chunk 在本轮只校验一次。复制完成前须保持 Reader 打开。新的复制会话会独立校验输入。
 
 本地 Manifest 快照使用支持 ZIP64 的标准 ZIP 容器,带强制尾部索引。当前 profile 直接要求
 `bundle/index`，没有旧格式探测、无索引兼容或 Central Directory fallback。所有新

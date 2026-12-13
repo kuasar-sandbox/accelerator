@@ -217,7 +217,7 @@ func TestPresenceSegmentedPrefixKeepsEncryptedGeometry(t *testing.T) {
 				t.Fatal(err)
 			}
 			second := newRecordWriter(&segmented, &optionTestCodec{}, prefix, header, geometry)
-			if _, err := emitPlan(context.Background(), second, plan, tc.source, nil, nil); err != nil {
+			if _, err := emitPlan(context.Background(), second, plan, tc.source, writeOptions{}, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := second.Close(); err != nil {
