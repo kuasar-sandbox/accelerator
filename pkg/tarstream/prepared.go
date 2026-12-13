@@ -33,6 +33,13 @@ func Prepare(ctx context.Context, name string, src sparse.Source, indexMemory ui
 		return nil, ErrInvalidDigest
 	}
 	p := &Prepared{src: src, name: name, size: src.Size()}
+	if previous, ok := src.(*Prepared); ok {
+		// Keep the original source's size guard across entry-name changes.
+		if previous.src == nil || previous.src.Size() != p.size {
+			return nil, ErrInvalidDigest
+		}
+		p.src = previous.src
+	}
 	p.id.payloadSize = p.size
 	var known, committed bool
 	if provider, ok := src.(IdentityProvider); ok {
@@ -82,7 +89,7 @@ func Prepare(ctx context.Context, name string, src sparse.Source, indexMemory ui
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if src.Size() != p.size {
+	if p.src.Size() != p.size {
 		return nil, ErrInvalidDigest
 	}
 	return p, nil

@@ -300,3 +300,37 @@ func TestPreparedDeclarationIsNotVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPreparedRebindingKeepsOriginalSizeGuard(t *testing.T) {
+	ctx := t.Context()
+	src := &commitSource{size: 4096, kind: sparse.Data}
+	p, err := Prepare(ctx, "disk", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"image", "overlay"} {
+		p, err = Prepare(ctx, name, p, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan, err := p.Plan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.size++
+	if _, _, err := p.CarrierDigest(); !errors.Is(err, ErrInvalidDigest) {
+		t.Fatalf("derive a name from resized source: %v", err)
+	}
+	if _, err := p.Plan(ctx); !errors.Is(err, ErrInvalidDigest) {
+		t.Fatalf("plan a resized source: %v", err)
+	}
+	if err := plan.WriteTo(ctx, io.Discard); !errors.Is(err, ErrInvalidDigest) {
+		t.Fatalf("write a resized source: %v", err)
+	}
+	for _, invalid := range []*Prepared{p, {}} {
+		if _, err := Prepare(ctx, "disk", invalid, 0); !errors.Is(err, ErrInvalidDigest) {
+			t.Fatalf("rebind an invalid declaration: %v", err)
+		}
+	}
+}
