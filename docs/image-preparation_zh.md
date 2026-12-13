@@ -14,6 +14,19 @@ Accelerator 维护 `pkg/flatten`、`pkg/image`、`pkg/remote` 中共享的 OCI/�
 
 `PrepareImage`、`PrepareArchive`、`PrepareDir` 选择并制备不可变逻辑内容，返回的 `PreparedImage` 持有制备出的私有 rootfs（或借用选定目录）、layout、Plan 和 FD，直到 `Close` 等待活动输出结束并释放自有资源。原始归档和层 body 在制备期间消费并关闭，不会保留到 `PreparedImage.Close`。调用者负责执行资源、输入稳定性、目标 writer 和结果发布。以下章节定义精确边界；只写完 payload 不等于工件发布成功。
 
+### 在 Linux 上启用 AgentFS
+
+Go 调用者可以在 `PrepareImage`、`PrepareArchive`、`Build` 或
+`remote.Config.Prepare` 中将 `flatten.Options.Backend` 设为
+`flatten.BackendAgentFS`。默认仍使用 `BackendNative`。AgentFS 缓存已验证的层数据，
+直接用这些数据生成 EROFS，无需解包出 POSIX 根文件系统。
+EROFS 镜像和运行配置 ZIP 沿用现有格式。
+
+`CASDir` 留空时，缓存仅用于本次制备。也可指定由构建端控制的目录，以便跨构建复用镜像层。
+请为解码后的缓存单独预留空间，最终对象仓另行计入。
+`DedupMode` 默认为 `DedupHybrid16K`，也支持 `DedupHybrid64K`、
+`DedupParallel4K` 和 `DedupOff`。
+
 ## 镜像 payload 与运行配置
 
 ### 字节布局

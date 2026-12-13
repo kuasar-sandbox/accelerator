@@ -14,6 +14,20 @@ The linked Go EROFS generator handles OCI, directory and archive preparation. Im
 
 `PrepareImage`, `PrepareArchive` and `PrepareDir` select and prepare immutable logical content. Their `PreparedImage` retains the prepared rootfs (or borrows the selected directory), layout, Plan and descriptors until `Close` joins any active output and releases owned resources. Original archive and layer bodies are consumed and closed during preparation, not retained until `PreparedImage.Close`. Callers own execution-resource limits, stable input, the requested writer and publication of the final result. The sections below define the exact boundaries; successful payload writes alone are not successful artifact publication.
 
+### Opt in to AgentFS on Linux
+
+Go callers can set `flatten.Options.Backend` to `flatten.BackendAgentFS` with
+`PrepareImage`, `PrepareArchive`, `Build`, or `remote.Config.Prepare`.
+The default remains `BackendNative`. AgentFS caches verified layer payloads
+and assembles EROFS directly from those payloads without unpacking a POSIX
+rootfs. The EROFS image and runtime configuration ZIP use the existing formats.
+
+Leave `CASDir` empty to use a cache scoped to one preparation, or point it
+at a directory controlled by the builder to reuse layers across builds.
+Budget space for the decoded cache separately from the final object store.
+`DedupMode` defaults to `DedupHybrid16K`. Other modes are `DedupHybrid64K`,
+`DedupParallel4K`, and `DedupOff`.
+
 ## Image payload and runtime configuration
 
 ### Byte layout
