@@ -416,6 +416,8 @@ The programmatic API in `accelerator/pkg/tarstream` includes `WriteTo` (any `spa
 
 ## Multi-Manifest Bundle carrier
 
+When assembling one Bundle from immutable local Readers, use `Writer.NewCopySession` and pass each selected Manifest to `CopySession.CopyManifest` in layer order. A session verifies a shared Chunk once per Reader, including when different Manifests reference it. Keep the Readers open through the copy. Each new session verifies its own inputs.
+
 Local Manifest snapshots use a standard ZIP container with ZIP64 support and a **mandatory tail index**. The current profile requires `bundle/index` directly: no legacy-format probing, unindexed compatibility or Central Directory fallback.
 
 ```text

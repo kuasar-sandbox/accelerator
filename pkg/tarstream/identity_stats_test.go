@@ -2,6 +2,9 @@ package tarstream
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"hash"
 	"slices"
 	"testing"
 )
@@ -54,7 +57,7 @@ func TestPresenceIdentityDoesNotAllocateForLegacyLayout(t *testing.T) {
 	presence := bytes.Repeat([]byte{0x55}, count/4)
 	allocations := func(legacyLayout []extent) float64 {
 		return testing.AllocsPerRun(5, func() {
-			identity := newIdentityAccumulator(payload, legacyLayout, count*4096, 0, presence, stored)
+			identity := newIdentityAccumulator(t.Context(), payload, legacyLayout, count*4096, 0, presence, stored)
 			if identity.payloadRemaining != count*4096 {
 				t.Fatalf("presence payload bytes: %d", identity.payloadRemaining)
 			}
@@ -63,5 +66,53 @@ func TestPresenceIdentityDoesNotAllocateForLegacyLayout(t *testing.T) {
 	withoutLegacy := allocations(nil)
 	if withLegacy := allocations(stored); withLegacy != withoutLegacy {
 		t.Fatalf("unused legacy layout increased allocations: empty=%g fragmented=%g", withoutLegacy, withLegacy)
+	}
+}
+
+type cancelPayloadHash struct {
+	hash.Hash
+	cancel  context.CancelFunc
+	written int
+}
+
+func (h *cancelPayloadHash) Write(p []byte) (int, error) {
+	n, err := h.Hash.Write(p)
+	h.written += n
+	if h.written >= 2*len(identityZeros) {
+		h.cancel()
+	}
+	return n, err
+}
+
+func TestIdentityCancellationInsideOmittedZeros(t *testing.T) {
+	const size = 256 << 10
+	for _, tc := range []struct {
+		name   string
+		stored []extent
+	}{
+		{"trailing", nil},
+		{"interior", []extent{{Offset: 0, Size: 4096}, {Offset: size - 4096, Size: 4096}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			bitmap := bytes.Repeat([]byte{0xff}, size/4096/8)
+			a := newIdentityAccumulator(ctx, size, nil, 0, 0, bitmap, tc.stored)
+			h := &cancelPayloadHash{Hash: a.payload, cancel: cancel}
+			a.payload = h
+			var err error
+			if len(tc.stored) == 0 {
+				_, err = a.finish("disk", size, size)
+			} else {
+				var n int
+				n, err = a.Write(make([]byte, 8192))
+				if n != 4096 {
+					t.Fatalf("consumed %d stored bytes, want the first page", n)
+				}
+			}
+			if !errors.Is(err, context.Canceled) || h.written > 2*len(identityZeros)+4096 {
+				t.Fatalf("hashed %d bytes, error %v", h.written, err)
+			}
+		})
 	}
 }

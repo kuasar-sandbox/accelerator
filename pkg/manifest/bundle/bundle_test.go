@@ -1076,3 +1076,48 @@ func FuzzReader(f *testing.F) {
 		}
 	})
 }
+
+func TestCopySessionScopesVerificationToOneReader(t *testing.T) {
+	fixture := newTestFixture(t, "G1")
+	defer fixture.reader.Close()
+	counter := &payloadCountingReaderAt{inner: bytes.NewReader(fixture.data), ranges: []byteRange{{0, int64(len(fixture.data))}}}
+	open := func() *Reader {
+		r, err := NewReader(counter, int64(len(fixture.data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = r.Close() })
+		return r
+	}
+	first, second := open(), open()
+	var output bytes.Buffer
+	w, err := NewWriter(&output, fixture.admission, WriterOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := w.NewCopySession()
+	for _, source := range []*Reader{first, second} {
+		before := counter.reads.Load()
+		if err := session.CopyManifest(t.Context(), fixture.root, source); err != nil {
+			t.Fatal(err)
+		}
+		verified := counter.reads.Load()
+		if verified == before {
+			t.Fatal("new Reader was not verified")
+		}
+		if err := session.CopyManifest(t.Context(), fixture.root, source); err != nil {
+			t.Fatal(err)
+		}
+		if counter.reads.Load() != verified {
+			t.Fatal("repeated selection reread the same Reader")
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := session.CopyManifest(ctx, fixture.root, first); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cached selection cancellation: %v", err)
+	}
+	if err := w.Finalize(fixture.root); err != nil {
+		t.Fatal(err)
+	}
+}

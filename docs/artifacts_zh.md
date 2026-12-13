@@ -516,6 +516,8 @@ Zero 为字面 Data 规避上限。测试及性能结果须区分索引预算、
 
 ## 多 Manifest Bundle 载体
 
+从不可变的本地 Reader 组装一个 Bundle 时，调用 `Writer.NewCopySession`，再按层序将选中的 Manifest 传给 `CopySession.CopyManifest`。同一个 Reader 中被多个 Manifest 引用的 Chunk 在本轮只校验一次。复制完成前须保持 Reader 打开。新的复制会话会独立校验输入。
+
 本地 Manifest 快照使用支持 ZIP64 的标准 ZIP 容器,带强制尾部索引。当前 profile 直接要求
 `bundle/index`，没有旧格式探测、无索引兼容或 Central Directory fallback。所有新
 Bundle 的物理布局为：

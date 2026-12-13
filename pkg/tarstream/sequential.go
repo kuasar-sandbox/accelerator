@@ -2,6 +2,7 @@ package tarstream
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
@@ -100,7 +101,11 @@ func (v *sequentialVerifier) finish() error {
 		v.err = fmt.Errorf("%w: non-canonical payload header metadata", ErrInvalidCanonicalTarstream)
 		return v.err
 	}
-	recomputed := v.identity.finish(v.meta.name, uint64(v.meta.logical), uint64(v.meta.payloadSize))
+	recomputed, err := v.identity.finish(v.meta.name, uint64(v.meta.logical), uint64(v.meta.payloadSize))
+	if err != nil {
+		v.err = err
+		return err
+	}
 	if subtle.ConstantTimeCompare(recomputed.payload[:], declared.payload[:]) != 1 ||
 		subtle.ConstantTimeCompare(recomputed.digest[:], declared.digest[:]) != 1 {
 		v.err = ErrDigestMismatch
@@ -263,7 +268,7 @@ func sourceFromSequential(r io.Reader, name string, options readOptions) (sparse
 		return nil, "", fmt.Errorf("%w: metadata tail size %d exceeds %d", ErrInvalidCanonicalTarstream, tailSize, maxMetadataTailSize)
 	}
 	identity := newIdentityAccumulator(
-		uint64(view.meta.payloadSize), payloadExtents, payloadPacked, view.meta.logical-view.meta.payloadSize, view.meta.presence, view.meta.extents,
+		context.Background(), uint64(view.meta.payloadSize), payloadExtents, payloadPacked, view.meta.logical-view.meta.payloadSize, view.meta.presence, view.meta.extents,
 	)
 	view.src = io.TeeReader(view.src, identity)
 	verifier := &sequentialVerifier{reader: tracked, meta: &view.meta, options: options, identity: identity, encrypted: geometry != nil}

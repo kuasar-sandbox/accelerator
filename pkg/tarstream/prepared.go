@@ -56,11 +56,14 @@ func Prepare(ctx context.Context, name string, src sparse.Source, indexMemory ui
 		if err != nil {
 			return nil, err
 		}
-		acc := plan.accumulator()
+		acc := plan.accumulator(ctx)
 		if err := plan.copyPayload(ctx, acc, src); err != nil {
 			return nil, err
 		}
-		measured := acc.finish(name, p.size, boundary)
+		measured, err := acc.finish(name, p.size, boundary)
+		if err != nil {
+			return nil, err
+		}
 		if known && measured.digest != p.id.digest {
 			return nil, ErrDigestMismatch
 		}

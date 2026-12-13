@@ -365,9 +365,9 @@ func makePayloadHeaders(name string, logical, stored, payloadSize int64, sparseE
 	}
 }
 
-func (p *writePlan) accumulator() *identityAccumulator {
+func (p *writePlan) accumulator(ctx context.Context) *identityAccumulator {
 	return newIdentityAccumulator(
-		uint64(p.payloadSize), nil, p.payloadPacked, p.logical-p.payloadSize, p.presence, p.extents,
+		ctx, uint64(p.payloadSize), nil, p.payloadPacked, p.logical-p.payloadSize, p.presence, p.extents,
 	)
 }
 
@@ -393,7 +393,7 @@ func emitPlan(ctx context.Context, w io.Writer, plan *writePlan, src sparse.Sour
 	payloadWriter := w
 	var identity *identityAccumulator
 	if declared == nil {
-		identity = plan.accumulator()
+		identity = plan.accumulator(ctx)
 		payloadWriter = io.MultiWriter(w, identity)
 	}
 	if err := plan.copyPayload(ctx, payloadWriter, src); err != nil {
@@ -416,7 +416,11 @@ func emitPlan(ctx context.Context, w io.Writer, plan *writePlan, src sparse.Sour
 	if declared != nil {
 		computed = *declared
 	} else {
-		computed = identity.finish(plan.name, uint64(plan.logical), uint64(plan.payloadSize))
+		var err error
+		computed, err = identity.finish(plan.name, uint64(plan.logical), uint64(plan.payloadSize))
+		if err != nil {
+			return [32]byte{}, err
+		}
 		if opts.identityCheck != nil {
 			if err := opts.identityCheck(computed.digest); err != nil {
 				return [32]byte{}, fmt.Errorf("tarstream: %s: logical identity: %w", plan.name, err)
