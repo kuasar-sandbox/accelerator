@@ -105,6 +105,8 @@ extern "C" char* cache_rocks_open(const char* path, cache_rocks_config cfg,
   data.table_factory = opts.table_factory;
   data.compression = rocksdb::kNoCompression;
   data.enable_blob_files = true;
+  // Blob payloads share the existing table-cache budget across all data CFs.
+  data.blob_cache = table.block_cache;
   data.min_blob_size = 4 << 10;
   data.blob_file_size = 256 << 20;
   data.enable_blob_garbage_collection = true;

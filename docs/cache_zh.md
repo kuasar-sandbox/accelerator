@@ -6,7 +6,7 @@
 
 `cache-ctl` 是项目里**跨 sandbox 共享**的内容缓存层。它把客户端反复
 读取的 chunk 在节点本地与节点间集群里重复使用,减少对远端 S3-compatible
-object storage 的读取。embedded 部署可从本地 RocksDB BlockCache 服务热点,
+object storage 的读取。embedded 部署可从本地 RocksDB 共享 block/blob cache 服务热点,
 也支持外部 Redis-compatible backend。同一份二进制,
 通过 YAML 配置切换三种运行形态(`local` / `shard` / `tiered`),
 适配不同部署场景。
@@ -496,7 +496,7 @@ Wire 帧头只携带 32 字节 `Hash`——Object 与 Shard 都不需要告诉�
 | 参数/选项 | 默认 | 含义 |
 |---|---|---|
 | `disk_bytes` | 1 TiB | BlockCache 大小计算输入及每个 Sketch generation 的成功写入字节预算([频率统计与磁盘淘汰](#频率统计与磁盘淘汰)),**不是强制磁盘配额** |
-| `mem_ratio` | 0.01 | 共享 BlockCache=disk_bytes×mem_ratio,最小 64 MiB |
+| `mem_ratio` | 0.01 | 共享 block/blob cache=disk_bytes×mem_ratio,最小 64 MiB |
 | `block_size` | 64 KiB | SST data block 大小 |
 | `bloom_bits` | 15 | 每 key Bloom 位数,实际假阳性率不是固定文档百分比 |
 | compression | none | 固定 RocksDB 选项;加密 chunk 已是高熵 |
@@ -506,7 +506,8 @@ Wire 帧头只携带 32 字节 `Hash`——Object 与 Shard 都不需要告诉�
 | compaction | leveled/default | 实际组织遵守底层配置 |
 | pin L0 filter/index | true | 同时设置 CacheIndexAndFilterBlocks 与 PinL0FilterAndIndexBlocksInCache,不表示所有 level metadata 永久 pin |
 
-index/filter 与 data block 共用 BlockCache。不能把它们当成独立保证常驻的预算,
+所有 CF 的 SST index/filter/data block 与 BlobDB payload 共用一套配置的 LRU,
+blob 缓存不增加独立预算。不能把这些条目当成独立保证常驻的预算,
 也不能由此推出所有 key 单次 I/O。
 
 #### Column Family 隔离
@@ -530,6 +531,8 @@ cache 淘汰按频率进行,不等于 store 的 generation 生命周期。
   `.blob` 文件(达到阈值也可进入 blob 路径)。
 - `blob_file_size = 256 MiB`:blob 文件目标大小。
 - BlobDB GC 开启:后台回收无引用的 blob 文件。
+- BlobDB 与 SST block cache 共用同一套 LRU。读取时填充缓存,flush 时不预填,
+  因此 flush 后或缓存淘汰后的第一次读取仍可能访问 blob 文件。
 
 大 value 在 LSM 中留下 key/blob reference，payload 追加到 blob 文件，可减少普通 key compaction 重写的大 value 数据。实际写放大取决于 key、RocksDB 格式、负载、compaction 和 blob GC。读取 blob value 可能在找到 SST reference 后还需额外 I/O。
 
@@ -867,7 +870,7 @@ Cache 调用方使用的 `pkg/readerr` 分类在包装链中保持：已确认 m
 
 ### L1(tiered 进程内嵌 embedded tier)
 
-配置的 BlockCache 是一项主要 native-memory 额度，不是完整进程上限。memtable/write buffer、native metadata、BlobDB/compaction、wire payload pool、active/previous CMS generation 与临时 buffer 需分别计入。缓存中的 index/filter block 共享 BlockCache，不能再次视为独立 pinned 区域重复计数。
+配置的 block/blob cache 是一项主要 native-memory 额度，不是完整进程上限。SST index/filter/data block 与 BlobDB payload 在同一额度内竞争。memtable/write buffer、native metadata、BlobDB/compaction、wire payload pool、active/previous CMS generation 与临时 buffer 需分别计入。缓存中的 index/filter block 共享这套 cache，不能再次视为独立 pinned 区域重复计数。
 
 按 embedded 后端契约（[RocksDB 调优](#rocksdb-调优)）的实际配置和最小值推导 cache 额度。Go heap、在飞 request/fill 并发、native 与 OS 内存都取决于负载。DirectReads 可减少受支持数据读取的 page cache，但不表示全进程 page-cache 用量为零。应测量整个进程/cgroup，而非把单项额度当作总量限制。
 
