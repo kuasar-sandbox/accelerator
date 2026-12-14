@@ -4,7 +4,7 @@
 
 This guide owns the complete content-cache service: deployment and configuration, wire operations, tier/EC behavior, backend implementations, failure handling and diagnostics. Choose RocksDB or a separately managed Redis-compatible backend within this same service. The authoritative origin is [Store](store.md); [data transfer](transfer.md) describes the client path.
 
-`cache-ctl` is the platform's content cache **shared across sandboxes**. It reuses frequently read chunks on one node and across a shard cluster, reducing reads from remote S3-compatible object storage. Embedded deployments can serve hot content from RocksDB BlockCache; a Redis-compatible external backend is also available. One binary supports three YAML-selected modes: `local`, `shard` and `tiered`.
+`cache-ctl` is the platform's content cache **shared across sandboxes**. It reuses frequently read chunks on one node and across a shard cluster, reducing reads from remote S3-compatible object storage. Embedded deployments can serve hot content from RocksDB's shared block/blob cache; a Redis-compatible external backend is also available. One binary supports three YAML-selected modes: `local`, `shard` and `tiered`.
 
 ## Add a first cache to a working Store path
 
@@ -447,7 +447,7 @@ Placing shard identity in the value makes a surviving peer's existing shard disc
 | Parameter/option | Default | Meaning |
 |---|---|---|
 | `disk_bytes` | 1 TiB. | BlockCache sizing and successful-write byte budget per sketch generation ([Frequency tracking and disk eviction](#frequency-tracking-and-disk-eviction)); **not an enforced disk quota**. |
-| `mem_ratio` | 0.01. | Shared BlockCache budget = disk_bytes × mem_ratio, minimum 64 MiB. |
+| `mem_ratio` | 0.01. | Shared block/blob cache budget = disk_bytes × mem_ratio, minimum 64 MiB. |
 | `block_size` | 64 KiB. | SST data-block size. |
 | `bloom_bits` | 15. | Bits per key for Bloom filters; actual false-positive behavior is not a fixed documented percentage. |
 | Compression | None. | Fixed RocksDB option; encrypted chunk values are already high-entropy. |
@@ -457,7 +457,7 @@ Placing shard identity in the value makes a surviving peer's existing shard disc
 | Compaction | Leveled/default RocksDB behavior. | Data organization follows the underlying configured options. |
 | Pin L0 filters/indexes | true. | CacheIndexAndFilterBlocks plus PinL0FilterAndIndexBlocksInCache; this does not pin every level's metadata forever. |
 
-Index/filter blocks and data blocks share the configured BlockCache. Do not count them as independent guaranteed resident budgets or infer one-I/O reads for every key.
+SST index/filter/data blocks and BlobDB payloads share one configured LRU across all CFs. Blob caching adds no separate cache budget. Do not count these entries as independent guaranteed resident budgets or infer one-I/O reads for every key.
 
 #### Column-family isolation
 
@@ -476,6 +476,7 @@ All three CFs enable RocksDB BlobDB with fixed options, not YAML knobs:
 - `min_blob_size = 4 KiB`: smaller values remain inline in SST; values at/above the threshold can reside in separate blob files.
 - `blob_file_size = 256 MiB`: target blob-file sizing.
 - Blob garbage collection is enabled to reclaim stale/unreferenced blob data.
+- BlobDB uses the same LRU as the SST block cache. Reads populate it; flush-time prepopulation is disabled, so the first read after a flush or cache eviction can still access the blob file.
 
 Large values leave a key/blob reference in the LSM; payloads are appended to blob files, reducing the amount of large-value data rewritten during ordinary key compaction. Actual amplification depends on key sizes, RocksDB format, workload, compaction and blob GC. Fetching a blob value can require additional I/O beyond locating its SST reference.
 
@@ -776,7 +777,7 @@ Connection capacity counts idle, borrowed and dialing connections under the same
 
 ### L1: an embedded tier inside a tiered process
 
-The configured BlockCache is one major native-memory allowance, not a complete process limit. Account separately for memtables/write buffers, native metadata, BlobDB/compaction activity, wire payload pools, active/previous CMS generations and transient buffers. Cached index/filter blocks share the configured BlockCache; do not count them again as independently pinned memory.
+The configured block/blob cache is one major native-memory allowance, not a complete process limit. SST index/filter/data blocks and BlobDB payloads compete within that same allowance. Account separately for memtables/write buffers, native metadata, BlobDB/compaction activity, wire payload pools, active/previous CMS generations and transient buffers. Cached index/filter blocks share this cache; do not count them again as independently pinned memory.
 
 Derive the cache allowance from the actual sizing configuration and minimum size in the embedded-backend contract ([RocksDB tuning](#rocksdb-tuning)). Go heap, in-flight request/fill concurrency and native/OS memory are workload-dependent. DirectReads can reduce supported data-read page caching but does not imply zero process-wide page-cache use. Measure the whole process/cgroup rather than treating one allowance as an enforced total.
 
