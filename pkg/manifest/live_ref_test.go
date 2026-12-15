@@ -80,3 +80,47 @@ func TestLiveRefRejectsAmbiguousIdentities(t *testing.T) {
 		t.Fatal("accepted oversized locator")
 	}
 }
+
+func TestLiveObjectRef(t *testing.T) {
+	var id [32]byte
+	for i := range id {
+		id[i] = byte(i)
+	}
+	const path = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+	ref := NewLiveObjectRef(id)
+	if ref.String() != "live://"+path {
+		t.Fatal(ref)
+	}
+	if got, err := ParseLiveObjectID(path); err != nil || got != id {
+		t.Fatalf("id %x: %v", got, err)
+	}
+	for _, qualifier := range []string{"digest", "hmac"} {
+		r := ref
+		r.DigestScheme, r.Digest = qualifier, strings.Repeat("d", 64)
+		r.Source = strings.Repeat("s", 64)
+		r.Runtime = RuntimeIdentity{Basename: strings.Repeat("r", MaxRuntimeBasenameBytes), Digest: strings.Repeat("b", 64)}
+		parsed, err := ParseRef(r.String())
+		if err != nil || parsed != r || len(r.Base().String()) > 194 || len(r.String()) > 530 {
+			t.Fatalf("round trip %+v: %v", parsed, err)
+		}
+		if parsed.Service().String() != "live://"+path+"@"+qualifier+":"+r.Digest {
+			t.Fatal(parsed.Service())
+		}
+	}
+	if _, err := ParseLiveObjectID(strings.TrimPrefix(liveVector, "live://")); err == nil {
+		t.Error("legacy JSON interpreted as short ID")
+	}
+	for _, bad := range []string{path + "=", path[:42], path + "A", path[:42] + "9", path[:20] + "\n" + path[21:], path[:42] + "/", path[:42] + "+"} {
+		if _, err := ParseLiveObjectID(bad); err == nil {
+			t.Errorf("accepted malformed ID %q", bad)
+		}
+		if _, err := ParseRef("live://" + bad); err == nil {
+			t.Errorf("accepted malformed ref %q", bad)
+		}
+	}
+	for _, suffix := range []string{"@source:a@source:b", "@location:disk", "@digest:abc", "@source:s@digest:" + strings.Repeat("a", 64)} {
+		if _, err := ParseRef(ref.String() + suffix); err == nil {
+			t.Errorf("accepted qualifier %q", suffix)
+		}
+	}
+}

@@ -97,6 +97,27 @@ func ParseLiveLocator(encoded string) (LiveLocator, error) {
 	return v, nil
 }
 
+// NewLiveObjectRef encodes the fixed-size identity of a frozen object.
+// The publisher owns the mapping back to a frozen view. Integrity constraints
+// and receiver-local routing remain separate qualifiers on the reference.
+func NewLiveObjectRef(id [32]byte) Ref {
+	return Ref{Scheme: RefSchemeLive, Path: base64.RawURLEncoding.EncodeToString(id[:])}
+}
+
+// ParseLiveObjectID accepts only a canonical, unpadded SHA-256-sized ID.
+// Legacy JSON locators have a separate parser and cannot be this short.
+func ParseLiveObjectID(encoded string) ([32]byte, error) {
+	var id [32]byte
+	if len(encoded) != base64.RawURLEncoding.EncodedLen(len(id)) {
+		return id, errors.New("live ref: wrong object ID length")
+	}
+	n, err := base64.RawURLEncoding.Strict().Decode(id[:], []byte(encoded))
+	if err != nil || n != len(id) {
+		return [32]byte{}, errors.New("live ref: noncanonical object ID")
+	}
+	return id, nil
+}
+
 // NewLiveRef constructs the unqualified service reference for a frozen locator.
 func NewLiveRef(v LiveLocator) (Ref, error) {
 	path, err := EncodeLiveLocator(v)
@@ -159,7 +180,11 @@ func (r Ref) validateLive() error {
 	if r.Location != "" {
 		return errors.New("live ref: location qualifier is not allowed")
 	}
-	if _, err := ParseLiveLocator(r.Path); err != nil {
+	if len(r.Path) == base64.RawURLEncoding.EncodedLen(32) {
+		if _, err := ParseLiveObjectID(r.Path); err != nil {
+			return err
+		}
+	} else if _, err := ParseLiveLocator(r.Path); err != nil {
 		return err
 	}
 	if (r.DigestScheme == "") != (r.Digest == "") {
