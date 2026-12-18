@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"math/rand"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kuasar-sandbox/accelerator/pkg/cache"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/codec"
 	mc "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
-	"math/rand"
-	"testing"
-	"time"
 )
 
 type rangeCounter struct {
@@ -69,8 +73,17 @@ func TestPartialReadPressureAdmission(t *testing.T) {
 		}
 		read(size + 5)
 		read(size + 42)
-		if enc.decrypts.Load() != 2 || getter.calls.Load() != int64(2+enc.ranges) {
-			t.Fatalf("unexpected promotion %d %d", enc.decrypts.Load(), getter.calls.Load())
+		if !compressed && (enc.ranges != 3 || enc.decrypts.Load() != 1 || s.chunkCache.bytes != size+1) {
+			t.Fatal("repeat miss fetched or promoted RAW early")
+		}
+		if compressed && s.chunkCache.bytes != size {
+			t.Fatal("unexpected compressed entry size")
+		}
+		for i := 0; i < promoteHits; i++ {
+			read(size + 512 + i)
+		}
+		if enc.decrypts.Load() != 2 || getter.calls.Load() != 2 || s.chunkCache.bytes != size {
+			t.Fatalf("promotion: %d decodes, %d loads, %d bytes", enc.decrypts.Load(), getter.calls.Load(), s.chunkCache.bytes)
 		}
 		for h, v := range getter.chunks {
 			if sha256.Sum256(v) != h {
@@ -93,109 +106,245 @@ func TestPartialReadPressureAdmission(t *testing.T) {
 	}
 }
 
-// A waiter arriving during range decode must receive the full result.
-func TestConcurrentPartialPromotion(t *testing.T) {
-	c := newDecryptedChunkCache(1, 4096, time.Hour)
-	defer c.close()
-	seed, err := c.acquireOrLoad(context.Background(), testDecryptedChunkKey(0), func(context.Context) ([]byte, error) { return make([]byte, 4096), nil })
+// A retained handle may call back into its owner. Exercise release timing
+// with an active reader and verify that the cache is not locked on release.
+type observedRawBlob struct {
+	cache.Blob
+	releases  atomic.Int32
+	onRelease func()
+}
+
+func (b *observedRawBlob) Release() {
+	b.releases.Add(1)
+	b.onRelease()
+	b.Blob.Release()
+}
+
+func seedPartialCache(t *testing.T, d time.Duration) *decryptedChunkCache {
+	t.Helper()
+	c := newDecryptedChunkCache(1, 8192, d)
+	t.Cleanup(c.close)
+	l, err := c.acquireOrLoad(context.Background(), testDecryptedChunkKey(0), func(context.Context) ([]byte, error) { return make([]byte, 4096), nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	seed.release()
-	key := testDecryptedChunkKey(1)
-	started, release := make(chan struct{}), make(chan struct{})
-	result := make(chan *decryptedChunkLease, 2)
-	go func() {
-		lease, err := c.acquirePartial(context.Background(), key, true, func(_ context.Context, probe bool) ([]byte, error) {
-			if probe {
-				close(started)
-				<-release
-				return nil, nil
+	l.release()
+	return c
+}
+
+func TestRetainedRawLifetime(t *testing.T) {
+	for _, what := range []string{"evict", "close", "expire", "promote", "stale promotion", "close during load"} {
+		t.Run(what, func(t *testing.T) {
+			c := seedPartialCache(t, time.Hour)
+			key := testDecryptedChunkKey(1)
+			key.plaintextSize = 4096
+			blob := &observedRawBlob{Blob: cache.NewMemBlob(make([]byte, 4097)), onRelease: func() {
+				if !c.mu.TryLock() {
+					t.Fatal("release under lock")
+				}
+				c.mu.Unlock()
+			}}
+			l, err := c.acquireChunk(context.Background(), key, func(_ context.Context, allow bool) ([]byte, cache.Blob, error) {
+				if !allow {
+					t.Fatal("expected RAW")
+				}
+				if what == "close during load" {
+					c.close()
+				}
+				return nil, blob, nil
+			})
+			if err != nil {
+				t.Fatal(err)
 			}
-			return bytes.Repeat([]byte{0x62}, 4096), nil
-		})
-		if err != nil {
-			t.Error(err)
-		}
-		result <- lease
-	}()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("no probe")
-	}
-	go func() {
-		lease, err := c.acquireOrLoad(context.Background(), key, func(context.Context) ([]byte, error) { t.Error("unexpected second load"); return nil, context.Canceled })
-		if err != nil {
-			t.Error(err)
-		}
-		result <- lease
-	}()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		c.mu.Lock()
-		pending := c.inflight[key]
-		joined := pending != nil && pending.shared
-		c.mu.Unlock()
-		if joined {
-			break
-		}
-		if time.Now().After(deadline) {
-			close(release)
-			t.Fatal("no waiter")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	close(release)
-	for range 2 {
-		select {
-		case l := <-result:
-			if l == nil || len(l.bytes()) != 4096 || l.bytes()[7] != 0x62 {
-				t.Fatal("invalid promoted lease")
+			dst := bytes.Repeat([]byte{1}, 4096)
+			switch what {
+			case "evict":
+				next, err := c.acquireOrLoad(context.Background(), testDecryptedChunkKey(3), func(context.Context) ([]byte, error) { return make([]byte, 4096), nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+				next.release()
+			case "close":
+				c.close()
+			case "expire":
+				c.mu.Lock()
+				c.expireLocked(time.Now().Add(2 * time.Hour))
+				c.unlock()
+			case "promote":
+				c.promote(l.entry, dst)
+				next := c.acquire(key)
+				if next == nil || next.entry.raw != nil || !bytes.Equal(next.bytes(), dst) || c.bytes != 4096 {
+					t.Fatal("missing plaintext")
+				}
+				next.release()
+			case "stale promotion":
+				c.close()
+				c.promote(l.entry, dst)
+				if !allZero(dst) {
+					t.Fatal("stale plaintext retained")
+				}
+			}
+			if blob.releases.Load() != 0 || l.entry.raw != blob {
+				t.Fatal("pinned Blob released")
 			}
 			l.release()
-		case <-time.After(3 * time.Second):
-			t.Fatal("waiter blocked")
-		}
+			c.close()
+			if blob.releases.Load() != 1 || c.bytes != 0 || len(c.entries) != 0 || len(c.inflight) != 0 {
+				t.Fatal("leaked handle or entry")
+			}
+		})
 	}
 }
 
-func TestPartialAdmissionRetryAndClose(t *testing.T) {
-	c := newDecryptedChunkCache(1, 4096, time.Hour)
-	defer c.close()
+func TestRawBoundaryAndReuse(t *testing.T) {
+	c := seedPartialCache(t, time.Hour)
+	c.mu.Lock()
+	defer c.unlock()
+	if c.preferRawLocked(8192) || !c.preferRawLocked(4096) {
+		t.Fatal("format byte budget")
+	}
+	cold := c.lru.Back().Value.(*decryptedChunkEntry)
+	cold.hits = promoteHits
+	if c.preferRawLocked(4096) {
+		t.Fatal("hot victim should retain eager policy")
+	}
+}
+
+func TestRawConcurrentPromotion(t *testing.T) {
 	ctx := context.Background()
-	seed, err := c.acquireOrLoad(ctx, testDecryptedChunkKey(0), func(context.Context) ([]byte, error) { return make([]byte, 4096), nil })
+	c := seedPartialCache(t, time.Hour)
+	key := testDecryptedChunkKey(2)
+	key.plaintextSize = 4096
+	var loads, promotions atomic.Int32
+	blob := &observedRawBlob{Blob: cache.NewMemBlob(make([]byte, 4097)), onRelease: func() {}}
+	start, advance := make(chan struct{}), make(chan struct{})
+	var group sync.WaitGroup
+	for range 24 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			l, err := c.acquireChunk(ctx, key, func(_ context.Context, raw bool) ([]byte, cache.Blob, error) {
+				if !raw {
+					t.Error("missing RAW permission")
+				}
+				if loads.Add(1) == 1 {
+					close(start)
+				}
+				<-advance
+				return nil, blob, nil
+			})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer l.release()
+			if l.promote {
+				promotions.Add(1)
+				c.promote(l.entry, make([]byte, 4096))
+			}
+			if l.entry.raw != nil {
+				if len(l.entry.raw.Bytes()) != 4097 || blob.releases.Load() != 0 {
+					t.Error("released before last reader")
+				}
+			} else if len(l.bytes()) != 4096 {
+				t.Error("lost promoted entry")
+			}
+		}()
+	}
+	<-start
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err := c.acquireOrLoad(cancelCtx, key, func(context.Context) ([]byte, error) { t.Error("second loader"); return nil, context.Canceled })
+	close(advance)
+	group.Wait()
+	if err != context.Canceled || loads.Load() != 1 || promotions.Load() != 1 || blob.releases.Load() != 1 {
+		t.Fatalf("waiter=%v loads=%d promotions=%d releases=%d", err, loads.Load(), promotions.Load(), blob.releases.Load())
+	}
+}
+
+func TestRawLoadFailureRetry(t *testing.T) {
+	c := seedPartialCache(t, time.Hour)
+	key := testDecryptedChunkKey(3)
+	key.plaintextSize = 4096
+	_, err := c.acquireChunk(context.Background(), key, func(_ context.Context, _ bool) ([]byte, cache.Blob, error) { return nil, nil, context.Canceled })
+	if err != context.Canceled || c.acquire(key) != nil || len(c.inflight) > 0 {
+		t.Fatal("failed load cached")
+	}
+	l, err := c.acquireChunk(context.Background(), key, func(_ context.Context, raw bool) ([]byte, cache.Blob, error) {
+		if !raw {
+			t.Fatal("expected RAW on retry")
+		}
+		return nil, cache.NewMemBlob(make([]byte, 4097)), nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	seed.release()
-	key := testDecryptedChunkKey(1)
-	canceled, cancel := context.WithCancel(ctx)
-	defer cancel()
-	_, err = c.acquirePartial(canceled, key, true, func(ctx context.Context, probe bool) ([]byte, error) {
-		if !probe {
-			t.Fatal("expected range attempt")
+	l.release()
+	for round := 0; round < 2; round++ {
+		for i := 0; i < promoteHits; i++ {
+			next := c.acquire(key)
+			if next.promote != (i == promoteHits-1) {
+				t.Fatal("unexpected promotion threshold")
+			}
+			if next.promote {
+				if round == 0 {
+					c.promote(next.entry, nil)
+				} else {
+					c.promote(next.entry, make([]byte, 4096))
+				}
+			}
+			next.release()
 		}
-		cancel()
-		return nil, ctx.Err()
-	})
-	if err != context.Canceled {
-		t.Fatalf("canceled probe: %v", err)
 	}
-	if len(c.inflight) != 0 || len(c.recent) != 0 {
-		t.Fatal("failed probe was retained")
+	if c.entries[key].raw != nil || c.bytes != 4096 {
+		t.Fatal("failed promotion retry")
 	}
-	l, err := c.acquirePartial(ctx, key, true, func(_ context.Context, probe bool) ([]byte, error) {
-		if !probe {
-			t.Fatal("retry should still use a range")
+}
+
+type concurrentRangeCounter struct{ *countingChunkEncryptor }
+
+func (r concurrentRangeCounter) DecryptChunkRangeTo(ctx context.Context, k [32]byte, b []byte, n, off int, dst []byte) error {
+	return r.inner.DecryptChunkRangeTo(ctx, k, b, n, off, dst)
+}
+
+func TestConcurrentRawPageReads(t *testing.T) {
+	ctx := context.Background()
+	const size = 128 << 10
+	dec := concurrentRangeCounter{&countingChunkEncryptor{inner: &mc.AESChunkEncryptor{}}}
+	g := &chunkMapGetter{chunks: map[store.ContentKey][]byte{}}
+	m := &codec.Manifest{Version: codec.Version1, ImageSize: 2 * size}
+	var keys [][32]byte
+	p := make([]byte, 2*size)
+	rand.New(rand.NewSource(412)).Read(p)
+	for i := 0; i < 2; i++ {
+		ct, h, k, err := dec.inner.EncryptChunk(ctx, [32]byte{1}, p[i*size:(i+1)*size])
+		if err != nil || ct[0] != mc.ChunkFormatAESRaw {
+			t.Fatal("RAW fixture", err)
 		}
-		c.close()
-		return nil, nil
-	})
-	if err != nil || l != nil || len(c.inflight) != 0 || len(c.recent) != 0 || c.bytes != 0 {
-		t.Fatal("closed cache retained state")
+		g.chunks[h] = ct
+		keys = append(keys, k)
+		m.Entries = append(m.Entries, codec.ChunkEntry{Offset: uint64(i * size), Size: size, CiphertextHash: h})
 	}
-	if _, err = c.acquireOrLoad(ctx, key, func(context.Context) ([]byte, error) { t.Fatal("load after close"); return nil, nil }); err != errManifestChunkCacheClosed {
-		t.Fatalf("closed: %v", err)
+	s := newManifestStream(m, keys, g, g, dec)
+	defer s.Close()
+	s.chunkCache.maxEntries = 1
+	check := func(off, n int) {
+		dst := make([]byte, n)
+		got, err := s.ReadAt(ctx, dst, uint64(off))
+		if err != nil || got != n || !bytes.Equal(dst, p[off:off+n]) {
+			t.Errorf("read %d/%d failed: %d %v", off, n, got, err)
+		}
+	}
+	check(0, 4096)
+	check(size+1, 4096)
+	check(size, size)
+	var wg sync.WaitGroup
+	for n := 0; n < 32; n++ {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); check(size+i*4096, 4096) }(n)
+	}
+	wg.Wait()
+	if g.calls.Load() != 2 || dec.decrypts.Load() != 2 {
+		t.Fatalf("got %d loads, %d full decodes", g.calls.Load(), dec.decrypts.Load())
 	}
 }
