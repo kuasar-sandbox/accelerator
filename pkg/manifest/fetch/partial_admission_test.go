@@ -176,7 +176,17 @@ func TestRetainedRawLifetime(t *testing.T) {
 				if next == nil || next.entry.raw != nil || !bytes.Equal(next.bytes(), dst) || c.bytes != 4096 {
 					t.Fatal("missing plaintext")
 				}
+				// The old RAW lease and the new plaintext lease retire independently.
+				plain := next.bytes()
+				want := bytes.Clone(plain)
+				c.close()
+				if !bytes.Equal(next.bytes(), want) {
+					t.Fatal("close cleared promoted plaintext while pinned")
+				}
 				next.release()
+				if !allZero(plain) {
+					t.Fatal("promoted plaintext retained after its final reader")
+				}
 			case "stale promotion":
 				c.close()
 				c.promote(l.entry, dst)
