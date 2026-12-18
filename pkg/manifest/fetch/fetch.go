@@ -350,11 +350,47 @@ func (s *manifestStream) readChunkAt(ctx context.Context, buf []byte, chunkIdx, 
 		return s.readChunkDirect(ctx, buf, chunkIdx, e, offset)
 	}
 
-	lease, err := s.chunkCache.acquireOrLoad(ctx, key, func(ctx context.Context) ([]byte, error) {
-		return s.loadOwnedPlainChunk(ctx, chunkIdx, e)
+	dec, ok := s.decryptor.(chunkRangeDecryptor)
+	// A forward scan enters each new chunk at its first byte. Keep that
+	// case on the full path so the next page needs no second Getter call.
+	const maxRange = 4 << 10
+	if !ok || offset == e.Offset || len(buf) > maxRange || len(buf) > int(e.Size)/8 {
+		lease, err := s.chunkCache.acquireOrLoad(ctx, key, func(ctx context.Context) ([]byte, error) {
+			return s.loadOwnedPlainChunk(ctx, chunkIdx, e)
+		})
+		if err != nil {
+			return 0, err
+		}
+		defer lease.release()
+		return copyChunkRange(buf, lease.bytes(), chunkIdx, e, offset, end)
+	}
+	// Keep the verified ciphertext available if a waiter arrives during decode.
+	var blob cache.Blob
+	var ct []byte
+	lease, err := s.chunkCache.acquirePartial(ctx, key, true, func(ctx context.Context, probe bool) ([]byte, error) {
+		if blob == nil {
+			b, ciphertext, err := s.verifiedBlob(ctx, chunkIdx, e)
+			if err != nil {
+				return nil, err
+			}
+			blob, ct = b, ciphertext
+		}
+		if probe && len(ct) > 0 && ct[0] == crypto.ChunkFormatAESRaw {
+			if err := dec.DecryptChunkRangeTo(ctx, s.keys[chunkIdx], ct, int(e.Size), int(offset-e.Offset), buf); err != nil {
+				return nil, fmt.Errorf("chunk %d: range decrypt: %w", chunkIdx, err)
+			}
+			return nil, nil
+		}
+		return s.decodeOwned(ctx, chunkIdx, e, ct)
 	})
+	if blob != nil {
+		blob.Release()
+	}
 	if err != nil {
 		return 0, err
+	}
+	if lease == nil {
+		return len(buf), nil
 	}
 	defer lease.release()
 	return copyChunkRange(buf, lease.bytes(), chunkIdx, e, offset, end)
@@ -367,20 +403,11 @@ func (s *manifestStream) readChunkDirect(
 	e codec.ChunkEntry,
 	offset uint64,
 ) (int, error) {
-	blob, err := s.loadChunkAt(ctx, chunkIdx, loadOnDemand)
+	blob, ciphertext, err := s.verifiedBlob(ctx, chunkIdx, e)
 	if err != nil {
 		return 0, err
 	}
 	defer blob.Release()
-	ciphertext := blob.Bytes()
-	// The content key is SHA256(ciphertext) and is authenticated by the key
-	// table's AAD, so verifying the returned bytes against it rejects a corrupt
-	// or tampered chunk before the unauthenticated AES-CTR decrypt would turn
-	// attacker-chosen ciphertext into attacker-chosen plaintext. Hash the bytes
-	// as received and keep the borrowed Blob bytes immutable throughout decode.
-	if s.verifyContent && sha256.Sum256(ciphertext) != e.CiphertextHash {
-		return 0, readerr.Mark(fmt.Errorf("chunk %d: ciphertext hash mismatch (corrupt or tampered store/cache)", chunkIdx), false)
-	}
 	if offset == e.Offset && uint64(len(buf)) == uint64(e.Size) {
 		if err := s.decryptor.DecryptChunkTo(ctx, s.keys[chunkIdx], ciphertext, buf); err != nil {
 			return 0, fmt.Errorf("chunk %d: decrypt: %w", chunkIdx, err)
@@ -404,18 +431,35 @@ func (s *manifestStream) readChunkDirect(
 // loadOwnedPlainChunk allocates exactly one plaintext-sized cache buffer and
 // keeps the immutable Blob alive while the decryptor writes directly into it.
 func (s *manifestStream) loadOwnedPlainChunk(ctx context.Context, chunkIdx uint64, e codec.ChunkEntry) ([]byte, error) {
-	blob, err := s.loadChunkAt(ctx, chunkIdx, loadOnDemand)
+	blob, ciphertext, err := s.verifiedBlob(ctx, chunkIdx, e)
 	if err != nil {
 		return nil, err
 	}
+	defer blob.Release()
+	return s.decodeOwned(ctx, chunkIdx, e, ciphertext)
+}
+
+func (s *manifestStream) verifiedBlob(ctx context.Context, chunkIdx uint64, e codec.ChunkEntry) (cache.Blob, []byte, error) {
+	blob, err := s.loadChunkAt(ctx, chunkIdx, loadOnDemand)
+	if err != nil {
+		return nil, nil, err
+	}
 	ciphertext := blob.Bytes()
+	// The content key is SHA256(ciphertext) and is authenticated by the key
+	// table's AAD, so verifying the returned bytes against it rejects a corrupt
+	// or tampered chunk before the unauthenticated AES-CTR decrypt would turn
+	// attacker-chosen ciphertext into attacker-chosen plaintext. Hash the bytes
+	// as received and keep the borrowed Blob bytes immutable throughout decode.
 	if s.verifyContent && sha256.Sum256(ciphertext) != e.CiphertextHash {
 		blob.Release()
-		return nil, readerr.Mark(fmt.Errorf("chunk %d: ciphertext hash mismatch (corrupt or tampered store/cache)", chunkIdx), false)
+		return nil, nil, readerr.Mark(fmt.Errorf("chunk %d: ciphertext hash mismatch (corrupt or tampered store/cache)", chunkIdx), false)
 	}
+	return blob, ciphertext, nil
+}
+
+func (s *manifestStream) decodeOwned(ctx context.Context, chunkIdx uint64, e codec.ChunkEntry, ciphertext []byte) ([]byte, error) {
 	plain := make([]byte, e.Size)
-	err = s.decryptor.DecryptChunkTo(ctx, s.keys[chunkIdx], ciphertext, plain)
-	blob.Release()
+	err := s.decryptor.DecryptChunkTo(ctx, s.keys[chunkIdx], ciphertext, plain)
 	if err != nil {
 		clearSlice(plain)
 		return nil, fmt.Errorf("chunk %d: decrypt: %w", chunkIdx, err)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"github.com/kuasar-sandbox/accelerator/pkg/readerr"
+	"slices"
 	"sync"
 	"time"
 )
@@ -35,7 +36,8 @@ type decryptedChunkEntry struct {
 }
 
 type decryptedChunkLoad struct {
-	done chan struct{}
+	done   chan struct{}
+	shared bool // a second reader needs the same object
 }
 
 // decryptedChunkCache is a per-manifestStream plaintext cache. The resident
@@ -47,8 +49,11 @@ type decryptedChunkCache struct {
 
 	entries  map[decryptedChunkKey]*decryptedChunkEntry
 	inflight map[decryptedChunkKey]*decryptedChunkLoad
-	lru      list.List
-	bytes    int
+	// Hints affect admission only. Plaintext lookup always uses the full key.
+	recent [][32]byte
+	cursor int
+	lru    list.List
+	bytes  int
 
 	maxEntries int
 	maxBytes   int
@@ -108,6 +113,18 @@ func (c *decryptedChunkCache) acquire(key decryptedChunkKey) *decryptedChunkLeas
 	return &decryptedChunkLease{cache: c, entry: entry}
 }
 
+// A collision here can only select full admission. Plaintext reuse always
+// requires a complete decryptedChunkKey match.
+func (c *decryptedChunkCache) rememberLocked(hash [32]byte) {
+	const count = 64
+	if len(c.recent) < count {
+		c.recent = append(c.recent, hash)
+	} else {
+		c.recent[c.cursor] = hash
+		c.cursor = (c.cursor + 1) % count
+	}
+}
+
 // acquireOrLoad returns a pinned cache entry. Only one caller loads a missing
 // key at a time; waiters with a live context retry after a failed load instead
 // of inheriting another caller's cancellation or transient failure.
@@ -116,6 +133,13 @@ func (c *decryptedChunkCache) acquireOrLoad(
 	key decryptedChunkKey,
 	loader func(context.Context) ([]byte, error),
 ) (*decryptedChunkLease, error) {
+	return c.acquirePartial(ctx, key, false, func(ctx context.Context, _ bool) ([]byte, error) { return loader(ctx) })
+}
+
+// A nil result without error means the loader served the requested range.
+// If another reader joined during that operation, retry the full decode on
+// the same verified Blob before publishing the shared result.
+func (c *decryptedChunkCache) acquirePartial(ctx context.Context, key decryptedChunkKey, small bool, loader func(context.Context, bool) ([]byte, error)) (*decryptedChunkLease, error) {
 	for {
 		now := time.Now()
 		c.mu.Lock()
@@ -131,6 +155,7 @@ func (c *decryptedChunkCache) acquireOrLoad(
 			return &decryptedChunkLease{cache: c, entry: entry}, nil
 		}
 		if load := c.inflight[key]; load != nil {
+			load.shared = true
 			done := load.done
 			c.mu.Unlock()
 			select {
@@ -143,11 +168,26 @@ func (c *decryptedChunkCache) acquireOrLoad(
 
 		load := &decryptedChunkLoad{done: make(chan struct{})}
 		c.inflight[key] = load
+		pressure := len(c.entries) >= c.maxEntries || c.bytes+int(key.plaintextSize) > c.maxBytes
+		probe := small && pressure && !slices.Contains(c.recent, key.ciphertextHash)
 		c.mu.Unlock()
 
-		plain, err := loader(ctx)
-
+		plain, err := loader(ctx, probe)
 		c.mu.Lock()
+		if probe && err == nil && plain == nil {
+			if !load.shared {
+				if !c.closed {
+					c.rememberLocked(key.ciphertextHash)
+				}
+				delete(c.inflight, key)
+				close(load.done)
+				c.mu.Unlock()
+				return nil, nil
+			}
+			c.mu.Unlock()
+			plain, err = loader(ctx, false)
+			c.mu.Lock()
+		}
 		delete(c.inflight, key)
 		var lease *decryptedChunkLease
 		if err != nil {
@@ -272,6 +312,7 @@ func (c *decryptedChunkCache) close() {
 		return
 	}
 	c.closed = true
+	c.recent = nil
 	if c.timer != nil {
 		c.timer.Stop()
 		c.timer = nil
