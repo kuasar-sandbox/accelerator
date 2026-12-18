@@ -4,9 +4,11 @@ import (
 	"container/list"
 	"context"
 	"errors"
-	"github.com/kuasar-sandbox/accelerator/pkg/readerr"
 	"sync"
 	"time"
+
+	"github.com/kuasar-sandbox/accelerator/pkg/cache"
+	"github.com/kuasar-sandbox/accelerator/pkg/readerr"
 )
 
 const (
@@ -26,7 +28,11 @@ type decryptedChunkKey struct {
 	plaintextSize  uint32
 }
 
+// Each entry holds either plaintext or a pinned, immutable RAW object.
+// Its representation is immutable while any reader holds a lease.
 type decryptedChunkEntry struct {
+	raw      cache.Blob
+	hits     uint8 // saturates at the promotion threshold, protected by cache.mu
 	key      decryptedChunkKey
 	plain    []byte
 	lastUsed time.Time
@@ -34,16 +40,24 @@ type decryptedChunkEntry struct {
 	readers  int
 }
 
+func (e *decryptedChunkEntry) size() int {
+	if e.raw != nil {
+		return int(e.key.plaintextSize) + 1 // RAW format byte and uncompressed payload
+	}
+	return len(e.plain)
+}
+
 type decryptedChunkLoad struct {
 	done chan struct{}
 }
 
-// decryptedChunkCache is a per-manifestStream plaintext cache. The resident
+// decryptedChunkCache is a per-manifestStream read cache. The resident
 // entries are ordered most-recently-used first. Entries removed while a reader
 // is copying from them are retired immediately and cleared after the last
 // reader releases its lease.
 type decryptedChunkCache struct {
-	mu sync.Mutex
+	mu      sync.Mutex
+	retired []cache.Blob // detached under mu, released after unlocking
 
 	entries  map[decryptedChunkKey]*decryptedChunkEntry
 	inflight map[decryptedChunkKey]*decryptedChunkLoad
@@ -57,6 +71,16 @@ type decryptedChunkCache struct {
 	closed     bool
 }
 
+// Release can call back into the storage backend. Do not hold mu across it.
+func (c *decryptedChunkCache) unlock() {
+	retired := c.retired
+	c.retired = nil
+	c.mu.Unlock()
+	for _, b := range retired {
+		b.Release()
+	}
+}
+
 func newDecryptedChunkCache(maxEntries, maxBytes int, idleTTL time.Duration) *decryptedChunkCache {
 	return &decryptedChunkCache{
 		entries:    make(map[decryptedChunkKey]*decryptedChunkEntry),
@@ -67,34 +91,40 @@ func newDecryptedChunkCache(maxEntries, maxBytes int, idleTTL time.Duration) *de
 	}
 }
 
+const promoteHits = 4
+
 type decryptedChunkLease struct {
-	cache *decryptedChunkCache
-	entry *decryptedChunkEntry
-	plain []byte // non-nil only when the result was deliberately not admitted
+	promote bool
+	cache   *decryptedChunkCache
+	entry   *decryptedChunkEntry
 }
 
-func (l *decryptedChunkLease) bytes() []byte {
-	if l.entry != nil {
-		return l.entry.plain
-	}
-	return l.plain
-}
+func (l *decryptedChunkLease) bytes() []byte { return l.entry.plain }
 
 func (l *decryptedChunkLease) release() {
 	if l.entry != nil {
 		l.cache.releaseEntry(l.entry)
 		l.entry = nil
 	}
-	if l.plain != nil {
-		clearSlice(l.plain)
-		l.plain = nil
+}
+
+// Count reuse while holding the existing LRU lock. Only the reader that
+// reaches the threshold may convert the retained RAW object to plaintext.
+func (c *decryptedChunkCache) pinLocked(entry *decryptedChunkEntry, now time.Time) *decryptedChunkLease {
+	c.touchLocked(entry, now)
+	entry.readers++
+	l := &decryptedChunkLease{cache: c, entry: entry}
+	if entry.hits < promoteHits {
+		entry.hits++
+		l.promote = entry.raw != nil && entry.hits == promoteHits
 	}
+	return l
 }
 
 func (c *decryptedChunkCache) acquire(key decryptedChunkKey) *decryptedChunkLease {
 	now := time.Now()
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlock()
 	if c.closed {
 		return nil
 	}
@@ -103,9 +133,7 @@ func (c *decryptedChunkCache) acquire(key decryptedChunkKey) *decryptedChunkLeas
 	if entry == nil {
 		return nil
 	}
-	c.touchLocked(entry, now)
-	entry.readers++
-	return &decryptedChunkLease{cache: c, entry: entry}
+	return c.pinLocked(entry, now)
 }
 
 // acquireOrLoad returns a pinned cache entry. Only one caller loads a missing
@@ -116,23 +144,32 @@ func (c *decryptedChunkCache) acquireOrLoad(
 	key decryptedChunkKey,
 	loader func(context.Context) ([]byte, error),
 ) (*decryptedChunkLease, error) {
+	return c.acquireChunk(ctx, key, func(ctx context.Context, _ bool) ([]byte, cache.Blob, error) {
+		p, err := loader(ctx)
+		return p, nil, err
+	})
+}
+
+// A successful load transfers either the plaintext or one RAW Blob handle.
+// A loader that returns a Blob has already served its caller's range.
+func (c *decryptedChunkCache) acquireChunk(ctx context.Context, key decryptedChunkKey,
+	loader func(context.Context, bool) ([]byte, cache.Blob, error)) (*decryptedChunkLease, error) {
 	for {
 		now := time.Now()
 		c.mu.Lock()
 		if c.closed {
-			c.mu.Unlock()
+			c.unlock()
 			return nil, errManifestChunkCacheClosed
 		}
 		c.expireLocked(now)
 		if entry := c.entries[key]; entry != nil {
-			c.touchLocked(entry, now)
-			entry.readers++
-			c.mu.Unlock()
-			return &decryptedChunkLease{cache: c, entry: entry}, nil
+			l := c.pinLocked(entry, now)
+			c.unlock()
+			return l, nil
 		}
 		if load := c.inflight[key]; load != nil {
 			done := load.done
-			c.mu.Unlock()
+			c.unlock()
 			select {
 			case <-done:
 				continue
@@ -143,50 +180,86 @@ func (c *decryptedChunkCache) acquireOrLoad(
 
 		load := &decryptedChunkLoad{done: make(chan struct{})}
 		c.inflight[key] = load
-		c.mu.Unlock()
+		allowRaw := c.preferRawLocked(int(key.plaintextSize))
+		c.unlock()
 
-		plain, err := loader(ctx)
-
+		plain, raw, err := loader(ctx, allowRaw)
 		c.mu.Lock()
 		delete(c.inflight, key)
 		var lease *decryptedChunkLease
-		if err != nil {
-			clearSlice(plain)
-		} else {
-			if c.closed || c.maxEntries <= 0 || len(plain) > c.maxBytes {
-				lease = &decryptedChunkLease{cache: c, plain: plain}
-			} else {
-				entry := &decryptedChunkEntry{
-					key:      key,
-					plain:    plain,
-					lastUsed: time.Now(),
-					readers:  1,
-				}
+		if err == nil {
+			entry := &decryptedChunkEntry{key: key, plain: plain, raw: raw, lastUsed: time.Now(), readers: 1}
+			if !c.closed && c.maxEntries > 0 && entry.size() <= c.maxBytes {
 				entry.element = c.lru.PushFront(entry)
 				c.entries[key] = entry
-				c.bytes += len(plain)
+				c.bytes += entry.size()
 				c.evictCapacityLocked()
-				if entry.element == nil {
-					lease = &decryptedChunkLease{cache: c, plain: plain}
-				} else {
-					lease = &decryptedChunkLease{cache: c, entry: entry}
-					c.scheduleExpiryLocked()
-				}
+				c.scheduleExpiryLocked()
+			}
+			// Non-resident entries also live until their sole lease is released.
+			lease = &decryptedChunkLease{cache: c, entry: entry}
+		} else {
+			clearSlice(plain)
+			if raw != nil {
+				c.retired = append(c.retired, raw)
 			}
 		}
 		close(load.done)
-		c.mu.Unlock()
+		c.unlock()
 		return lease, err
 	}
 }
 
+// Use the LRU victim as a local reuse signal. If the evicted entry
+// was hot, decode its replacement once instead of repeatedly seeking CTR.
+func (c *decryptedChunkCache) preferRawLocked(size int) bool {
+	if c.maxEntries <= 0 || size >= c.maxBytes || (len(c.entries) < c.maxEntries && c.bytes+size <= c.maxBytes) {
+		return false
+	}
+	oldest := c.lru.Back()
+	if oldest == nil {
+		return false
+	}
+	victim := oldest.Value.(*decryptedChunkEntry)
+	// A RAW format byte must not force another eviction at the boundary.
+	return victim.hits < promoteHits && c.bytes-victim.size()+size < c.maxBytes
+}
+
+// promote replaces the resident value without changing any pinned view.
+// If the entry expired or was replaced during decode, discard the result.
+func (c *decryptedChunkCache) promote(old *decryptedChunkEntry, plain []byte) {
+	c.mu.Lock()
+	defer c.unlock()
+	if plain == nil {
+		old.hits = 0
+		return
+	}
+	if old.element == nil {
+		clearSlice(plain)
+		return
+	}
+	e := &decryptedChunkEntry{key: old.key, plain: plain, hits: promoteHits, lastUsed: old.lastUsed, element: old.element}
+	old.element = nil
+	e.element.Value = e
+	c.entries[e.key] = e
+	c.bytes += e.size() - old.size()
+}
+
+func (c *decryptedChunkCache) disposeLocked(entry *decryptedChunkEntry) {
+	if entry.raw != nil {
+		c.retired = append(c.retired, entry.raw)
+		entry.raw = nil
+	}
+	clearSlice(entry.plain)
+	entry.plain = nil
+}
+
 func (c *decryptedChunkCache) releaseEntry(entry *decryptedChunkEntry) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlock()
 	entry.readers--
 	if entry.readers == 0 && entry.element == nil {
-		clearSlice(entry.plain)
-		entry.plain = nil
+		c.disposeLocked(entry)
 	}
 }
 
@@ -232,10 +305,9 @@ func (c *decryptedChunkCache) retireLocked(entry *decryptedChunkEntry) {
 	c.lru.Remove(entry.element)
 	entry.element = nil
 	delete(c.entries, entry.key)
-	c.bytes -= len(entry.plain)
+	c.bytes -= entry.size()
 	if entry.readers == 0 {
-		clearSlice(entry.plain)
-		entry.plain = nil
+		c.disposeLocked(entry)
 	}
 }
 
@@ -262,12 +334,12 @@ func (c *decryptedChunkCache) expireIdle() {
 		c.expireLocked(now)
 		c.scheduleExpiryLocked()
 	}
-	c.mu.Unlock()
+	c.unlock()
 }
 
 func (c *decryptedChunkCache) close() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlock()
 	if c.closed {
 		return
 	}
