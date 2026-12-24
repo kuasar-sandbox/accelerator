@@ -14,7 +14,7 @@ Content addressing and deduplication are available capabilities, not the compone
 
 ## Recommended workflow
 
-1. **Choose durable storage and a portable reference.** Use local files for node-local work, a consistently mounted shared filesystem for shared file artifacts, or [Store](docs/store.md) for Manifest objects. A file path available on one node is not automatically available on another.
+1. **Choose durable storage and a portable reference.** Use local files for node-local work or a consistently mounted shared filesystem for shared file artifacts. A path available on one node may be unavailable on another. Use [Store](docs/store.md) for Manifest objects. In production, we recommend S3-compatible object storage as the `store-ctl` backend.
 2. **Prepare or import the artifact once.** Use the published `flatten-ctl` for OCI/directory images and [manifest-ctl transfer](docs/transfer.md) for upload, export, inspection and verification. Keep the complete returned reference, any parent/dependency references, the required Runtime identity, and the customer key for as long as the artifact is retained.
 3. **Verify reads from the intended consumer location.** Start with direct file or Store reads. Check a complete roundtrip before adding cache or moving a template to another node.
 4. **Add acceleration when origin reads justify it.** Start with a node-local `tiered` cache and Store origin. Add shared EC peers when capacity and observed reuse warrant them; five shard servers are not a prerequisite for one node or a cluster. Embedded RocksDB and separately managed Redis-compatible storage are both supported.
@@ -66,7 +66,7 @@ Do not interpret content encryption as a claim that every threat model leaks no 
 The command-line tools and Store/Cache services can be used independently of the full platform:
 
 - use `manifest-ctl` to ingest or fetch sparse artifacts;
-- run `store-ctl` with a filesystem root or an S3-compatible endpoint;
+- configure `store-ctl` with an S3-compatible endpoint, or use a filesystem root for development, testing and small deployments.
 - run `cache-ctl` in a local, sharded, or tiered topology;
 - link `app/store.Run` or `app/cache.Run` into a custom service binary. The official CLIs are peer callers of these same lifecycle functions; custom binaries do not exec or depend on `store-ctl`/`cache-ctl`.
 
