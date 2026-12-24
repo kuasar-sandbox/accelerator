@@ -14,7 +14,7 @@
 
 ## 推荐流程
 
-1. **选择持久存储和可移植引用。** 节点本地工作可使用文件，共享文件工件使用一致挂载的共享文件系统，Manifest 对象使用 [Store](docs/store_zh.md)。一个节点上的路径不会自动在其他节点可用。
+1. **选择持久存储和可移植引用。** 节点本地工作可使用文件，共享文件工件使用一致挂载的共享文件系统。一个节点上的路径不会自动在其他节点可用。Manifest 对象使用 [Store](docs/store_zh.md)，生产环境推荐为 `store-ctl` 配置 S3 兼容对象存储。
 2. **制备或导入一次工件。** OCI/目录镜像使用已发布的 `flatten-ctl`；上传、导出、检查和验证使用 [manifest-ctl 传输](docs/transfer_zh.md)。在工件保留期间，同时保存完整返回引用、父层/依赖引用、所需 Runtime 身份以及客户密钥。
 3. **从预期消费位置验证读取。** 先验证直接文件或 Store 路径，完成一次完整往返后，再增加缓存或把模板用于其他节点。
 4. **按源端读取需求增加加速。** 从节点本地 `tiered` cache 加 Store origin 开始；容量和实测复用收益需要时再增加共享 EC 节点。单节点或集群不以五个 shard 服务为前置条件。内嵌 RocksDB 与独立管理的 Redis-compatible 后端均受支持。
@@ -66,7 +66,7 @@
 命令行工具与 Store/Cache 服务可独立于完整平台使用：
 
 - 用 `manifest-ctl` ingest 或 fetch 稀疏工件;
-- 为 `store-ctl` 配置文件系统根目录或 S3-compatible endpoint;
+- 为 `store-ctl` 配置 S3 兼容存储的 endpoint，开发、测试和小规模部署也可使用文件系统根目录。
 - 以本地、分片或分层拓扑运行 `cache-ctl`;
 - 将 `app/store.Run` 或 `app/cache.Run` 静态链接进定制服务二进制。官方 CLI 与定制程序平级调用同一生命周期函数；定制程序不 exec、也不依赖安装 `store-ctl`/`cache-ctl`。
 

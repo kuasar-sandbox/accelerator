@@ -10,18 +10,21 @@
 
 ## 部署首个持久 Store
 
-[node-infra 部署](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/node-infra_zh.md)需要使用 Store 时，准备外部 Store 服务或复用已有服务，并将节点 `/etc/node-infra/manifest.yaml` 中的 `store.endpoint` 指向其可达地址。Store 服务所有者管理进程、后端存储和 generation source；node-infra 消费该 endpoint，不启动此服务。使用 Unix socket 时，将服务提供方持有的父目录挂载到节点容器，使替换后的 socket 仍然可见。后端数据目录由服务提供方保管，不要对已有服务的数据目录或监听地址再启动竞争 Store。
+[node-infra 部署](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/node-infra_zh.md)需要使用 Store 时，准备外部 Store 服务或复用已有服务，并将节点 `/etc/node-infra/manifest.yaml` 中的 `store.endpoint` 指向其可达地址。Store 服务所有者管理进程、后端存储和 generation source。node-infra 消费该 endpoint，不启动此服务。使用 Unix socket 时，将服务提供方持有的父目录挂载到节点容器，使替换后的 socket 仍然可见。后端由服务提供方管理。避免占用已有的监听地址，或让多个 Store 实例竞争写入同一个 FS 目录。
 
-部署新的 Store 时，先使用一个文件系统后端和直接客户端路径，S3 与 cache 可分别引入。
+**生产环境推荐为 `store-ctl` 配置 S3 兼容对象存储。** 多个节点上的 Store 实例可以使用同一 bucket 和前缀共享对象，无需挂载共享文件系统。各实例应保持 generation 列表一致。先验证客户端直连 Store 的读写路径，再按需增加缓存。
 
-1. 从同一选定发行组合安装 `store-ctl` 和 `manifest-ctl`，启动前创建持久根目录并让服务账号可写；FS 后端要求该目录已存在。选择消费者可达的 endpoint。loopback 监听只服务本地 network namespace；集群消费者需要受保护的可达地址或明确共享的服务。
-2. 保存完整配置，例如 `/etc/accelerator/store.yaml`：
+1. 从同一发行组合安装 `store-ctl` 和 `manifest-ctl`。准备好 bucket，在 Store 主机上验证 TLS 连接和目标前缀的访问权限。示例使用 AWS SDK 默认凭据链。S3 凭据由 Store 服务持有。Manifest 客户端使用 Store 的 RPC 地址和内容保护密钥。
+2. 将配置保存至 `/etc/accelerator/store.yaml`，按部署环境替换 [S3 后端](#s3-数据后端)的 endpoint、region、bucket 和前缀。示例监听地址仅供同一网络命名空间内的客户端访问。跨节点访问时，选择客户端可达且受保护的监听地址。
 
    ```yaml
    listen: 127.0.0.1:7100
-   backend: fs
-   fs:
-     root: /var/lib/kuasar-accelerator-store
+   backend: s3
+   s3:
+     endpoint: https://s3.example.com
+     region: us-east-1
+     bucket: kuasar-store
+     prefix: production
      verify_content_key: true
    generations:
      config: [G1]
@@ -30,9 +33,9 @@
    内联 generation 列表可直接使用，无需 `store-ctl init`。需要用管理命令维护列表时，改选一个 file 或 S3 generation source，首次启动前执行一次 `init`，不要在每次重启时重新初始化保留的 source。数据后端与 generation source 是独立选择。
 3. 由服务管理器运行 `store-ctl serve --config /etc/accelerator/store.yaml`，或在独立终端以前台方式运行。首次部署用普通 listener 即可；需要由管理器跨进程重启保留监听时，再选用 [socket activation](#命名监听与-socket-activation)。
 4. 将 Manifest 配置的 `store.endpoint` 指向该服务，保持 `cache.endpoint` 为空，提供保留的客户密钥，执行[工件上传、验证和读取](transfer_zh.md#发布并复用工件)。socket 已绑定或进程 active 不构成数据往返成功。`store-ctl info --config /etc/accelerator/store.yaml` 直接检查配置的后端/列表并报告数量，不探测运行中的 RPC listener。
-5. 按各自所有者备份对象目录、generation 列表、完整工件引用及客户密钥。切换当前写入 generation 时，保留镜像、模板、快照或父链仍需要的旧代。执行 rollout/purge 前阅读 [Admin 命令](#admin-命令)。
+5. 按各自所有者备份对象数据、generation 列表、完整工件引用及客户密钥。切换当前写入 generation 时，保留镜像、模板、快照或父链仍需要的旧代。执行 rollout/purge 前阅读 [Admin 命令](#admin-命令)。
 
-使用 S3 时，将数据后端替换为 [S3 配置](#s3-数据后端)，从 Store 主机核验 endpoint、凭据和 TLS 访问，远端后端凭据由服务持有。客户端只需要 Store endpoint 与内容保护密钥；两种部署都可按需增加本地 cache。
+开发、测试和小规模部署可使用 [FS 后端](#fs-数据后端)。保留内联 `generations` 列表，设置 `backend: fs`，并将 `s3` 配置块替换为 `fs` 配置块。启动前在本地盘或共享文件系统上创建 `fs.root` 目录，授予服务账号写权限。并发上传同一 key 时，即使一次 Put 成功，对象仍可能缺失。详见[可见性与故障边界](#可见性与故障边界)。
 
 ## 核心模型
 

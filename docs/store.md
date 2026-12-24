@@ -8,18 +8,21 @@ Use this guide to deploy an independent FS or S3-compatible Store, configure and
 
 ## Deploy a first persistent Store
 
-For a [node-infra deployment](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/node-infra.md) using Store, provision an external Store service or reuse an existing one, and set `store.endpoint` in the node's `/etc/node-infra/manifest.yaml` to its reachable address. The Store service owner manages its process, backend storage and generation source; node-infra consumes the endpoint and does not start the service. For a Unix socket, mount the provider-owned parent directory into the node container so socket replacement remains visible. The service's backend data directory stays with the provider. Do not start a competing Store against an existing service's data directory or listener.
+For a [node-infra deployment](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/node-infra.md) using Store, provision an external Store service or reuse an existing one, and set `store.endpoint` in the node's `/etc/node-infra/manifest.yaml` to its reachable address. The Store service owner manages its process, backend storage and generation source. The node-infra deployment consumes the endpoint and does not start the service. For a Unix socket, mount the provider-owned parent directory into the node container so socket replacement remains visible. Keep the backend under the service owner's control. Avoid reusing an active listener or running competing Store instances against the same FS directory.
 
-When provisioning a new Store, begin with one filesystem backend and a direct client path; S3 and cache can be introduced separately.
+**We recommend S3-compatible object storage for production deployments of `store-ctl`.** Store instances on multiple nodes can share a bucket and prefix without mounting a shared filesystem. Keep the generation list consistent across those instances. Verify the direct client path before adding an optional cache.
 
-1. Install `store-ctl` and `manifest-ctl` from the same selected release combination. Create the persistent root directory and make it writable by the service account before starting; the FS backend requires that directory to exist. Choose an endpoint reachable by the intended consumers. A loopback listener serves only the local network namespace; cluster consumers need a protected reachable address or a deliberately shared service.
-2. Save a complete configuration, for example `/etc/accelerator/store.yaml`:
+1. Install `store-ctl` and `manifest-ctl` from the same release combination. Prepare a bucket and verify TLS connectivity and access to the selected prefix from the Store host. This example uses the AWS SDK default credential chain. Keep S3 credentials with the Store service. Manifest clients use the Store RPC address and their content-protection key.
+2. Save the configuration in `/etc/accelerator/store.yaml`. Set the [S3 backend](#s3-data-backend) endpoint, region, bucket and prefix for your deployment. The example listener serves clients in the same network namespace. For remote clients, choose a protected address they can reach.
 
    ```yaml
    listen: 127.0.0.1:7100
-   backend: fs
-   fs:
-     root: /var/lib/kuasar-accelerator-store
+   backend: s3
+   s3:
+     endpoint: https://s3.example.com
+     region: us-east-1
+     bucket: kuasar-store
+     prefix: production
      verify_content_key: true
    generations:
      config: [G1]
@@ -28,9 +31,9 @@ When provisioning a new Store, begin with one filesystem backend and a direct cl
    This inline generation list is ready to use and needs no `store-ctl init`. To let the administration commands manage the list, instead select one file or S3 generation source and run `init` once before first startup. Do not reinitialize a retained source on each restart. Data backend and generation source are independent choices.
 3. Run `store-ctl serve --config /etc/accelerator/store.yaml` under your service manager, or in a dedicated foreground terminal. The ordinary listener is sufficient for a first service. [Socket activation](#named-listeners-and-socket-activation) is optional when the deployment needs a manager to retain listeners across process restarts.
 4. Point Manifest configuration at this `store.endpoint`, leave `cache.endpoint` empty, supply the retained customer key, and [upload, verify and read an artifact](transfer.md#publish-and-reuse-an-artifact). A bound socket or active process is not a successful data roundtrip. `store-ctl info --config /etc/accelerator/store.yaml` inspects the configured backend/list and reports counts; it does not probe the running RPC listener.
-5. Back up the object directory, generation list, complete artifact references and customer keys according to their owners. When changing the current write generation, retain every older generation still needed by an image, template, snapshot or parent chain. See [Administrative commands](#administrative-commands) before rollout or purge.
+5. Back up the object data, generation list, complete artifact references and customer keys according to their owners. When changing the current write generation, retain every older generation still needed by an image, template, snapshot or parent chain. See [Administrative commands](#administrative-commands) before rollout or purge.
 
-For S3, replace the data backend with the [S3 configuration](#s3-data-backend), verify endpoint/credentials/TLS access from the Store host, and keep remote backend credentials with the service. Clients only need the Store endpoint and their content-protection key. A local cache is optional in both deployments.
+For development, testing and small deployments, you can use the [FS backend](#filesystem-data-backend). Keep the inline `generations` list, set `backend: fs` and replace the `s3` block with `fs`. Create `fs.root` on local or shared storage and grant the service account write access before startup. Concurrent uploads of the same key can leave an object missing even after a successful Put. See [visibility and failure boundaries](#visibility-and-failure-boundaries).
 
 ## Core model
 
