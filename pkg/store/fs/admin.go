@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 )
@@ -61,7 +62,7 @@ func (s *Store) GenerationStats(ctx context.Context, generation store.Generation
 				}
 				return err
 			}
-			if entry.Type().IsRegular() {
+			if entry.Type().IsRegular() && !strings.HasPrefix(entry.Name(), stagingPrefix) {
 				count++
 			}
 			return nil

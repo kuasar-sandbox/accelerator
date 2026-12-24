@@ -8,6 +8,7 @@ import (
 	"hash"
 	"io"
 	"math"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -224,7 +225,7 @@ func (s *Server) Put(stream pb.Store_PutServer) error {
 	exists, err := s.backend.Exists(stream.Context(), generation, partition, key, expectedSize)
 	if err != nil {
 		s.stats.errN.Add(1)
-		return status.Errorf(codes.Internal, "put: exists: %v", err)
+		return status.Errorf(storageErrorCode(err), "put: exists: %v", err)
 	}
 	if exists {
 		s.stats.putDedup.Add(1)
@@ -235,7 +236,7 @@ func (s *Server) Put(stream pb.Store_PutServer) error {
 	handle, err := s.backend.OpenPut(generation, partition, key, expectedSize)
 	if err != nil {
 		s.stats.errN.Add(1)
-		return status.Errorf(codes.Internal, "open put: %v", err)
+		return status.Errorf(storageErrorCode(err), "open put: %v", err)
 	}
 	if contextual, ok := handle.(interface{ SetContext(context.Context) }); ok {
 		contextual.SetContext(stream.Context())
@@ -282,7 +283,7 @@ func (s *Server) Put(stream pb.Store_PutServer) error {
 		if err != nil {
 			s.stats.errN.Add(1)
 			_ = handle.Abort()
-			return status.Errorf(codes.Internal, "put: write: %v", err)
+			return status.Errorf(storageErrorCode(err), "put: write: %v", err)
 		}
 		if n != len(data) {
 			s.stats.errN.Add(1)
@@ -308,7 +309,13 @@ func (s *Server) Put(stream pb.Store_PutServer) error {
 	isNew, err := handle.Commit(key, verifyDigest)
 	if err != nil {
 		s.stats.errN.Add(1)
-		return status.Errorf(codes.InvalidArgument, "put: commit: %v", err)
+		code := storageErrorCode(err)
+		// Payload size was checked before Commit. A digest mismatch
+		// is a client error regardless of the backing store.
+		if verifyDigest != key {
+			code = codes.InvalidArgument
+		}
+		return status.Errorf(code, "put: commit: %v", err)
 	}
 	if isNew {
 		s.stats.putBytes.Add(uint64(nbytes))
@@ -316,6 +323,19 @@ func (s *Server) Put(stream pb.Store_PutServer) error {
 		s.stats.putDedup.Add(1)
 	}
 	return stream.SendAndClose(&pb.PutResponse{IsNew: isNew})
+}
+
+func storageErrorCode(err error) codes.Code {
+	switch {
+	case errors.Is(err, syscall.EOPNOTSUPP):
+		return codes.FailedPrecondition
+	case errors.Is(err, syscall.ESTALE):
+		return codes.Unavailable
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		return codes.ResourceExhausted
+	default:
+		return codes.Internal
+	}
 }
 
 func containsGeneration(generations []store.Generation, generation store.Generation) bool {

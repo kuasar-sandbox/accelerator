@@ -21,8 +21,9 @@ type adminStore interface {
 // openFSStore opens an existing filesystem object-data root.
 func openFSStore(cfg *Config) (*fs.Store, error) {
 	return fs.New(fs.Config{
-		Root:     cfg.FS.Root,
-		DirectIO: cfg.FS.DirectIO,
+		AtomicRename: cfg.FS.AtomicRename,
+		Root:         cfg.FS.Root,
+		DirectIO:     cfg.FS.DirectIO,
 	})
 }
 

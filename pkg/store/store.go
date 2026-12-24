@@ -106,9 +106,12 @@ type PutHandle interface {
 	// Commit closes the handle and verifies the streamed bytes against
 	// verifyDigest when the caller requested verification. Concrete
 	// handles also reject a key different from the key bound by OpenPut.
-	// Returns isNew=false for a pre-upload dedup hit, or true when this
-	// handle completed a new write. Success does not require an immediate
-	// read-after-write confirmation or exclusive ownership of the final path.
+	// Returns isNew=false for deduplication before upload or at publication,
+	// including a recovered link or rename with an ambiguous outcome. A true result
+	// reports a completed write. Neither value measures bytes transferred.
+	// Concurrent repairs of a short object can both report true when
+	// both writers pass the last size check before either rename.
+	// Success does not imply exclusive ownership or immediate visibility.
 	Commit(key ContentKey, verifyDigest ContentKey) (isNew bool, err error)
 
 	// Abort discards buffered data or removes a directly written file

@@ -8,8 +8,10 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"reflect"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -597,5 +599,50 @@ func TestGetObjectSnapshotsOnceAndSearchesNewestFirst(t *testing.T) {
 	wantOrder := []store.Generation{"G3", "G2", "G1"}
 	if !reflect.DeepEqual(backend.order, wantOrder) {
 		t.Fatalf("lookup order = %v, want %v", backend.order, wantOrder)
+	}
+}
+
+type failingCommitBackend struct {
+	Backend
+	err error
+}
+
+func (b failingCommitBackend) OpenPut(g store.Generation, p store.Partition, k store.ContentKey, size *int64) (store.PutHandle, error) {
+	h, err := b.Backend.OpenPut(g, p, k, size)
+	if err != nil {
+		return nil, err
+	}
+	return failingCommitHandle{h, b.err}, nil
+}
+
+type failingCommitHandle struct {
+	store.PutHandle
+	err error
+}
+
+func (h failingCommitHandle) Commit(store.ContentKey, store.ContentKey) (bool, error) {
+	_ = h.Abort()
+	return false, &os.LinkError{Op: "link", Old: "tmp", New: "final", Err: h.err}
+}
+
+func TestPutCommitStorageStatus(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code codes.Code
+	}{
+		{syscall.EOPNOTSUPP, codes.FailedPrecondition},
+		{syscall.ESTALE, codes.Unavailable},
+		{syscall.ENOSPC, codes.ResourceExhausted},
+		{syscall.EDQUOT, codes.ResourceExhausted},
+		{syscall.EIO, codes.Internal},
+	} {
+		t.Run(tc.err.Error(), func(t *testing.T) {
+			cli, _ := startBufconnServer(t, Options{Backend: failingCommitBackend{newFSStore(t, "G1"), tc.err}, VerifyKey: true})
+			data := []byte("payload")
+			_, err := streamPut(t, cli, pb.Partition_PARTITION_CHUNK, sha256.Sum256(data), data)
+			if status.Code(err) != tc.code {
+				t.Fatalf("got %v want %v", err, tc.code)
+			}
+		})
 	}
 }

@@ -84,3 +84,16 @@ func TestGenerationRefreshValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestAtomicRenameRequiresVerification(t *testing.T) {
+	_, err := LoadConfig(writeConfig(t, `
+backend: fs
+fs:
+  root: /store
+  atomic_rename: true
+  verify_content_key: false
+`), false)
+	if err == nil || !strings.Contains(err.Error(), "fs.atomic_rename requires fs.verify_content_key") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
