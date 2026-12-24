@@ -268,7 +268,7 @@ func canceledLeaves(err error) bool {
 
 func openBackend(ctx context.Context, cfg Config, credentials CredentialsProvider) (storeserver.Backend, func() error, error) {
 	if cfg.Backend == "fs" {
-		b, err := storefs.New(storefs.Config{Root: cfg.FS.Root, DirectIO: cfg.FS.DirectIO})
+		b, err := storefs.New(storefs.Config{Root: cfg.FS.Root, DirectIO: cfg.FS.DirectIO, AtomicRename: cfg.FS.AtomicRename})
 		return b, nopClose, err
 	}
 	c, err := sdkclient.New(ctx, sdkclient.Config{Endpoint: cfg.S3.Endpoint, Region: cfg.S3.Region, Bucket: cfg.S3.Bucket, PathStyle: cfg.S3PathStyle(), AccessKey: cfg.S3.AccessKey, SecretKey: cfg.S3.SecretKey, Credentials: credentials, TLS: sdkclient.TLSConfig{CACert: tlsCACert(cfg.S3.TLS), InsecureSkipVerify: tlsInsecure(cfg.S3.TLS)}})

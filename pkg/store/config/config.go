@@ -111,6 +111,9 @@ func (c *Config) UnmarshalYAML(node *yaml.Node) error {
 
 // FSConfig is the filesystem backend's parameter set.
 type FSConfig struct {
+	// AtomicRename stages verified uploads beside their final path on shared filesystems.
+	AtomicRename bool `yaml:"atomic_rename,omitempty"`
+
 	// Root is the on-disk directory that holds the store. It must
 	// exist before the filesystem object backend can be opened.
 	Root string `yaml:"root"`
@@ -452,6 +455,9 @@ func (c *Config) normalizeSelected(requireListen, expandEnvironment, generations
 
 	switch c.Backend {
 	case "fs":
+		if c.FS.AtomicRename && c.FS.VerifyContentKey != nil && !*c.FS.VerifyContentKey {
+			return fmt.Errorf("store-ctl: fs.atomic_rename requires fs.verify_content_key")
+		}
 		if c.FS.Root == "" {
 			return fmt.Errorf("store-ctl: fs.root is required for backend=fs")
 		}

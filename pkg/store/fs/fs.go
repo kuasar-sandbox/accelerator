@@ -4,20 +4,22 @@
 //
 //	{root}/{partition}/{generation}/{hex[:2]}/{hex[2:4]}/{hex}
 //
-// OpenPut writes that final path directly with create-exclusive semantics.
-// There is no upload staging directory and Commit never renames an object.
+// AtomicRename stages uploads in the destination directory. The default writes directly.
 package fs
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 )
@@ -37,8 +39,9 @@ var (
 // Config controls the filesystem data plane. Generation metadata is managed
 // independently by store-ctl's configured generation source.
 type Config struct {
-	Root     string
-	DirectIO bool
+	AtomicRename bool
+	Root         string
+	DirectIO     bool
 }
 
 type ownedFile interface {
@@ -49,6 +52,8 @@ type ownedFile interface {
 }
 
 type fileOps struct {
+	rename        func(string, string) error
+	syncDir       func(string) error
 	lstat         func(string) (os.FileInfo, error)
 	remove        func(string) error
 	mkdirAll      func(string, os.FileMode) error
@@ -59,9 +64,10 @@ type fileOps struct {
 // per Store (never global) so concurrency tests can force narrow pathname
 // races without serialising production operations.
 type Store struct {
-	root     string
-	directIO bool
-	ops      fileOps
+	atomicRename bool
+	root         string
+	directIO     bool
+	ops          fileOps
 
 	beforeMismatchRemove func(string)
 	beforeExclusiveOpen  func(string)
@@ -81,9 +87,12 @@ func New(cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("fs: root %s is not a directory", cfg.Root)
 	}
 	return &Store{
-		root:     cfg.Root,
-		directIO: cfg.DirectIO,
+		atomicRename: cfg.AtomicRename,
+		root:         cfg.Root,
+		directIO:     cfg.DirectIO,
 		ops: fileOps{
+			rename:   os.Rename,
+			syncDir:  syncDirectory,
 			lstat:    os.Lstat,
 			remove:   os.Remove,
 			mkdirAll: os.MkdirAll,
@@ -199,7 +208,7 @@ func (s *Store) inspectTarget(path string, expected sizeExpectation) (os.FileInf
 
 // OpenPut binds generation, partition, key, and a copied expected size. It
 // either returns a no-op handle for an already-valid target or creates the
-// final file with O_EXCL and records its identity.
+// upload file with O_EXCL and records its identity.
 func (s *Store) OpenPut(generation store.Generation, partition store.Partition, key store.ContentKey, expectedSize *int64) (store.PutHandle, error) {
 	if err := validateGeneration(generation); err != nil {
 		return nil, err
@@ -221,7 +230,12 @@ func (s *Store) OpenPut(generation store.Generation, partition store.Partition, 
 		if exists && valid {
 			return &noopPutHandle{key: key, expected: expected}, nil
 		}
-		if exists { // regular file with a confirmed size mismatch
+		uploadPath := finalPath
+		if s.atomicRename {
+			// NFSv3 rename replaces an existing target. Never unlink a concurrent
+			// publisher or expose a partial file, even when repairing a short object.
+			uploadPath = filepath.Join(filepath.Dir(finalPath), stagingPrefix+rand.Text())
+		} else if exists { // regular file with a confirmed size mismatch
 			if s.beforeMismatchRemove != nil {
 				s.beforeMismatchRemove(finalPath)
 			}
@@ -246,7 +260,7 @@ func (s *Store) OpenPut(generation store.Generation, partition store.Partition, 
 		if s.beforeExclusiveOpen != nil {
 			s.beforeExclusiveOpen(finalPath)
 		}
-		f, err := s.ops.openExclusive(finalPath, 0o644)
+		f, err := s.ops.openExclusive(uploadPath, 0o644)
 		if err != nil {
 			if errors.Is(err, fs.ErrExist) {
 				if s.afterExclusiveEEXIST != nil {
@@ -254,25 +268,26 @@ func (s *Store) OpenPut(generation store.Generation, partition store.Partition, 
 				}
 				continue
 			}
-			return nil, fmt.Errorf("fs: create final object %s: %w", finalPath, err)
+			return nil, fmt.Errorf("fs: create upload %s: %w", uploadPath, err)
 		}
 		identity, err := f.Stat()
 		if err != nil {
 			_ = f.Close()
-			// Without an fd identity we cannot prove that finalPath still
+			// Without an fd identity we cannot prove that uploadPath still
 			// names the file created above. Leave any pathname cleanup to a
-			// later size-aware Put instead of risking another writer's file.
-			return nil, fmt.Errorf("fs: stat created object %s: %w", finalPath, err)
+			// later cleanup instead of risking another writer's file.
+			return nil, fmt.Errorf("fs: stat created object %s: %w", uploadPath, err)
 		}
 		if !identity.Mode().IsRegular() {
 			_ = f.Close()
-			cleanupErr := s.removeIfSame(finalPath, identity)
-			return nil, errors.Join(fmt.Errorf("fs: created object %s is not regular", finalPath), cleanupErr)
+			cleanupErr := s.removeIfSame(uploadPath, identity)
+			return nil, errors.Join(fmt.Errorf("fs: created object %s is not regular", uploadPath), cleanupErr)
 		}
 		return &PutHandle{
 			store:      s,
 			file:       f,
 			finalPath:  finalPath,
+			uploadPath: uploadPath,
 			identity:   identity,
 			generation: generation,
 			partition:  partition,
@@ -282,11 +297,14 @@ func (s *Store) OpenPut(generation store.Generation, partition store.Partition, 
 	}
 }
 
-// PutHandle writes directly to the final object inode.
+const stagingPrefix = ".store-put-"
+
+// PutHandle owns only uploadPath until publication.
 type PutHandle struct {
 	store      *Store
 	file       ownedFile
 	finalPath  string
+	uploadPath string
 	identity   os.FileInfo
 	generation store.Generation
 	partition  store.Partition
@@ -333,8 +351,44 @@ func (h *PutHandle) Commit(key store.ContentKey, verifyDigest store.ContentKey) 
 		return false, h.fail(fmt.Errorf("fs: close final object: %w", err))
 	}
 	h.file = nil
-	if err := syncDirectory(filepath.Dir(h.finalPath)); err != nil {
-		return false, h.fail(fmt.Errorf("fs: sync object parent: %w", err))
+	if h.store.atomicRename {
+		// Rename normally replaces its destination without reporting a collision.
+		// Check for an already published winner, while still allowing two
+		// simultaneous publishers to atomically install identical content.
+		won, err := h.matchingPublication()
+		if err != nil {
+			return false, h.fail(err)
+		}
+		if won {
+			return h.acceptConflict()
+		}
+		// Catch a removed or replaced staging file. This check cannot
+		// prevent a substitution between Lstat and Rename.
+		current, err := h.store.ops.lstat(h.uploadPath)
+		if err != nil {
+			return false, h.fail(fmt.Errorf("fs: inspect staged object: %w", err))
+		}
+		if !os.SameFile(h.identity, current) {
+			return false, h.fail(errors.New("fs: staged object was replaced"))
+		}
+		if err := h.store.ops.rename(h.uploadPath, h.finalPath); err != nil {
+			if errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESTALE) {
+				if matched, checkErr := h.matchingPublication(); checkErr == nil && matched {
+					// A lost rename reply can make our own publication look
+					// like a competing one. Apply the same durability barrier.
+					if syncErr := h.syncParent(); syncErr != nil {
+						return false, h.fail(syncErr)
+					}
+					return h.acceptConflict()
+				}
+			}
+			return false, h.fail(fmt.Errorf("fs: publish object: %w", err))
+		}
+		// A directory sync failure must never roll back a published name.
+		h.uploadPath = ""
+	}
+	if err := h.syncParent(); err != nil {
+		return false, h.fail(err)
 	}
 
 	// Completion belongs to this upload, not to a read-after-write observation
@@ -342,6 +396,28 @@ func (h *PutHandle) Commit(key store.ContentKey, verifyDigest store.ContentKey) 
 	// and remote/shared filesystems need not expose current metadata immediately.
 	// Pre-upload dedup handles return false; this handle completed a real write.
 	return true, nil
+}
+
+func (h *PutHandle) syncParent() error {
+	if err := h.store.ops.syncDir(filepath.Dir(h.finalPath)); err != nil {
+		return fmt.Errorf("fs: sync object parent: %w", err)
+	}
+	return nil
+}
+
+// Match OpenPut's size-based deduplication without reading the winner.
+// The incoming upload has already passed digest and length validation.
+func (h *PutHandle) matchingPublication() (bool, error) {
+	_, _, valid, err := h.store.inspectTarget(h.finalPath, sizeExpectation{set: true, value: h.written})
+	return valid, err
+}
+
+func (h *PutHandle) acceptConflict() (bool, error) {
+	cleanupErr := h.removeOwned()
+	slog.Warn("fs: concurrent upload found a same-size object",
+		"generation", h.generation, "partition", h.partition,
+		"key", hex.EncodeToString(h.key[:]), "size", h.written, "cleanup_error", cleanupErr)
+	return false, nil
 }
 
 func (h *PutHandle) fail(primary error) error {
@@ -359,8 +435,11 @@ func (h *PutHandle) fail(primary error) error {
 }
 
 func (h *PutHandle) removeOwned() error {
-	if err := h.store.removeIfSame(h.finalPath, h.identity); err != nil {
-		return fmt.Errorf("fs: remove owned path %s: %w", h.finalPath, err)
+	if h.uploadPath == "" {
+		return nil
+	}
+	if err := h.store.removeIfSame(h.uploadPath, h.identity); err != nil {
+		return fmt.Errorf("fs: remove owned path %s: %w", h.uploadPath, err)
 	}
 	return nil
 }
