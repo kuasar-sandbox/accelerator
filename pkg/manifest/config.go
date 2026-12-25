@@ -107,9 +107,11 @@ func (c *Config) fetchOptions() fetch.Options {
 // back to client defaults when zero/empty. Timeout is a Go duration
 // string (e.g. "5s", "1m") so YAML stays human-readable.
 type StoreConfig struct {
-	Endpoint string `yaml:"endpoint"`
-	Pool     int    `yaml:"pool"`
-	Timeout  string `yaml:"timeout"`
+	// Targets is a node-owned allowlist. It never changes the default endpoint.
+	Targets  map[string]string `yaml:"targets,omitempty"`
+	Endpoint string            `yaml:"endpoint"`
+	Pool     int               `yaml:"pool"`
+	Timeout  string            `yaml:"timeout"`
 }
 
 // CacheConfig is the wire-level connection schema for the cache-ctl

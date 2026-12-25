@@ -36,10 +36,11 @@ const frameSize = 256 * 1024
 // HTTP/2 head-of-line-blocking relief for concurrent large transfers
 // while keeping the per-conn multiplexing benefits of gRPC.
 type Client struct {
-	conns   []*grpc.ClientConn
-	stubs   []pb.StoreClient
-	next    atomic.Uint32
-	timeout time.Duration
+	fallbacks []*Client // optional read-only secondary origins
+	conns     []*grpc.ClientConn
+	stubs     []pb.StoreClient
+	next      atomic.Uint32
+	timeout   time.Duration
 }
 
 // New dials `pool` independent gRPC ClientConns against endpoint
@@ -47,6 +48,9 @@ type Client struct {
 // defaults to 4. timeout is the per-RPC wall-clock budget; 0 means
 // no client-side deadline (server-side enforcement still applies).
 func New(endpoint string, pool int, timeout time.Duration) (*Client, error) {
+	if strings.HasPrefix(endpoint, fallbackPrefix) {
+		return newReadFallback(endpoint, pool, timeout)
+	}
 	if endpoint == "" {
 		return nil, errors.New("client: endpoint is required")
 	}
@@ -82,6 +86,11 @@ func New(endpoint string, pool int, timeout time.Duration) (*Client, error) {
 // closes are joined into a single returned error.
 func (c *Client) Close() error {
 	var errs []error
+	for _, f := range c.fallbacks {
+		if err := f.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	for _, cc := range c.conns {
 		if err := cc.Close(); err != nil {
 			errs = append(errs, err)
@@ -163,6 +172,13 @@ func (c *Client) admitWrite(ctx context.Context, requested store.Generation) (st
 // callers materialise anyway. Miss is translated from gRPC NotFound
 // to (false, nil, nil).
 func (c *Client) Get(ctx context.Context, partition store.Partition, key store.ContentKey) (bool, []byte, error) {
+	if len(c.fallbacks) > 0 {
+		return c.getWithFallback(ctx, partition, key)
+	}
+	return c.get(ctx, partition, key)
+}
+
+func (c *Client) get(ctx context.Context, partition store.Partition, key store.ContentKey) (bool, []byte, error) {
 	ctx, endAttempt := context.WithCancel(ctx)
 	defer endAttempt()
 	ctx, cancel := c.withTimeout(ctx)

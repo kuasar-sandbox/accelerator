@@ -47,6 +47,26 @@ flowchart TD
 - 不感知 docker / OCI / EROFS 等高层格式(它只看字节流);
 - 不做 ACL —— customer key、端点和引用的保护属于调用方/部署责任。
 
+## 具名 Store 目标
+
+应用可以为每次发布选择指定的 Store。保留 Manifest 配置中现有的 `manifest`、`crypto` 和 `chunker`，按需配置以下字段。
+
+```yaml
+store:
+  endpoint: "read-fallback:unix:///run/store-a.sock,unix:///run/store-b.sock"
+  targets:
+    a: unix:///run/store-a.sock
+    b: unix:///run/store-b.sock
+  pool: 4
+  timeout: 30s
+```
+
+`store.targets` 限定可选目标。普通写入继续使用 `store.endpoint`。应用为一次发布创建一个 `Config.NewMultiStoreWriter(ctx, "a,b", "any", warn)`，把它传给每个必要数据流的 `NewIngesterWithWriter`。全部成功后读取 `ActiveStores`，最后关闭 writer。每个目标使用独立连接池及单次 RPC 超时。需要独立副本时应使用不同存储根目录，两个服务可能指向同一共享文件系统上的同一份数据。
+
+- 默认策略或 `all` 要求所有目标成功。`any` 要求至少一个目标完整接收或去重所有必要对象。失败的目标在本次发布中不再参与。通过准入的目标必须使用相同的 generation 和 salt。
+- 每次 Put 并发发送同一份编码数据，等待各次尝试结束。`any` 仍可能等到慢端超时。取消会使本次发布失败。重新发布时新建 writer，已写对象可以去重。没有跨端回滚或后台自动补写。
+- 可选的 `read-fallback:` 让 Get 在未命中或临时故障时依次尝试其他端。若存在故障且所有端都没读到对象，返回错误。默认写入和写入准入仍走首个端点。原来的单端点配置继续有效。启用缓存时，需给缓存的 `origin.store.endpoint` 配置同等读取范围。启用新语法前先升级读端和缓存进程。
+
 ## 引用语法与命名位置
 
 `pkg/manifest` 同时提供 canonical ref parser。`manifest://` 只允许一个 64 位

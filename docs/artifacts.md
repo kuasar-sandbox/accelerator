@@ -46,6 +46,26 @@ Readers resolve logical sources and fetch chunks through the configured cache or
 - Understanding Docker, OCI, EROFS or other high-level payload formats: the data layer handles bytes and sparse geometry.
 - Implementing ACLs: the caller/deployment protects customer keys, endpoints and references.
 
+## Named Store destinations
+
+The Manifest configuration can allow applications to choose specific Store endpoints for each publication. Keep the existing `manifest`, `crypto` and `chunker` settings. A minimal Store section is shown below.
+
+```yaml
+store:
+  endpoint: "read-fallback:unix:///run/store-a.sock,unix:///run/store-b.sock"
+  targets:
+    a: unix:///run/store-a.sock
+    b: unix:///run/store-b.sock
+  pool: 4
+  timeout: 30s
+```
+
+`store.targets` is an allowlist. Ordinary writers continue to use `store.endpoint`. A caller can create one `Config.NewMultiStoreWriter(ctx, "a,b", "any", warn)`, pass it to `NewIngesterWithWriter` for each required stream and call `ActiveStores` after all streams have succeeded. Close the writer after the publication. Each destination gets its own pool and per-RPC timeout. Use distinct physical roots if independent copies are required. Two services on a shared filesystem can point at the same data.
+
+- An empty policy or `all` requires every selected Store. `any` requires at least one Store to acknowledge or deduplicate every required object. Failed destinations are excluded for the rest of the publication. Admission must agree on generation and salt across reachable participants.
+- Each Put sends the same encoded object concurrently and waits for the attempted writes. `any` can still wait for a slow RPC to time out. Cancellation fails the publication. A new attempt starts with a new writer and can reuse objects left by an earlier attempt. There is no cross-store rollback or background repair.
+- The optional `read-fallback:` endpoint tries Get in order on a miss or transient failure. A partial outage without a hit returns an error. Default writes and admission still use the first endpoint. A single existing endpoint remains valid. With a cache, configure its `origin.store.endpoint` for the same coverage. Upgrade readers and cache processes before using this endpoint syntax.
+
 ## Reference syntax and named locations
 
 `pkg/manifest` also exposes a canonical reference parser. A `manifest://` reference contains exactly one 64-character lowercase hexadecimal content key. Compose layers using an explicit reference array and `fetch.NewLayered`; `manifest://k1:k2` is not supported.
