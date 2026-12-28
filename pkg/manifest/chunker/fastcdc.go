@@ -150,14 +150,11 @@ func chunkCDC(r io.Reader, minSize, avgSize, maxSize uint32, cb Callback) error 
 		// repeatedly move the same bytes for small target chunk sizes.
 		if !eof && len(pending) < int(maxSize) {
 			used := copy(buf, pending)
-			n, err := io.ReadAtLeast(r, buf[used:], 1)
-			if err != nil {
-				if err == io.EOF || err == io.ErrUnexpectedEOF {
-					eof = true
-				} else {
-					return err
-				}
+			n, err := readCDCWindow(r, buf[used:], int(maxSize)-used)
+			if err != nil && err != io.EOF {
+				return err
 			}
+			eof = err == io.EOF
 			pending = buf[:used+n]
 		}
 
@@ -191,6 +188,31 @@ func chunkCDC(r io.Reader, minSize, avgSize, maxSize uint32, cb Callback) error 
 
 		pending = pending[cutPoint:]
 	}
+}
+
+// readCDCWindow fills the cut window across short reads. A Reader can
+// stop at a run boundary even when the next run is part of the same
+// segment. Only EOF ends that segment. Keep the full destination available
+// for read-ahead and distinguish a truncated input from a normal tail.
+func readCDCWindow(r io.Reader, dst []byte, need int) (int, error) {
+	const maxConsecutiveEmptyReads = 100
+	n, empty := 0, 0
+	for n < need {
+		m, err := r.Read(dst[n:])
+		n += m
+		if err != nil {
+			return n, err
+		}
+		if m == 0 {
+			empty++
+			if empty == maxConsecutiveEmptyReads {
+				return n, io.ErrNoProgress
+			}
+		} else {
+			empty = 0
+		}
+	}
+	return n, nil
 }
 
 // cdcCutPoint finds the CDC boundary within data using normalized
