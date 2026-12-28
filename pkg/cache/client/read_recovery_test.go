@@ -4,9 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -75,6 +78,51 @@ func startReadPeer(t *testing.T, path string, reply func(net.Conn, *wire.Request
 	t.Cleanup(stop)
 	return stop
 }
+
+func TestGetOversizedManifestResponse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.sock")
+	const size = wire.MaxFrameSize + 1
+	first := make(chan net.Conn, 1)
+	var calls atomic.Int32
+	startReadPeer(t, path, func(c net.Conn, _ *wire.Request) bool {
+		switch calls.Add(1) {
+		case 1:
+			first <- c
+			// Only send a header. The reader must reject it before waiting for the body.
+			var hdr [wire.ResponseHeaderSize]byte
+			binary.LittleEndian.PutUint32(hdr[:], size)
+			_, err := c.Write(hdr[:])
+			return err == nil
+		case 2:
+			if <-first == c {
+				t.Error("reused connection after oversized response")
+			}
+			return wire.WriteResponse(c, &wire.Response{Status: wire.StatusMiss}) == nil
+		default:
+			return false
+		}
+	})
+	getter, err := NewGetter(path, Options{Pool: 1, Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer getter.Close()
+
+	_, blob, err := getter.Get(context.Background(), store.PartitionManifest, store.ContentKey{})
+	if !errors.Is(err, wire.ErrFrameTooLarge) || !readerr.IsPermanent(err) || blob != nil || calls.Load() != 1 {
+		t.Fatalf("oversized Get: err=%v blob=%v calls=%d", err, blob, calls.Load())
+	}
+	for _, want := range []string{"partition=manifest", fmt.Sprintf("frame=%d bytes", size), fmt.Sprintf("limit=%d bytes", wire.MaxFrameSize), "cache.endpoint"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q missing %q", err, want)
+		}
+	}
+	result, blob, err := getter.Get(context.Background(), store.PartitionChunk, store.ContentKey{})
+	if err != nil || result != cache.CacheMiss || blob != nil || calls.Load() != 2 {
+		t.Fatalf("next Get: result=%v blob=%v err=%v calls=%d", result, blob, err, calls.Load())
+	}
+}
+
 func TestGetAndShardSingleAttemptHalfFrameAndCancellation(t *testing.T) {
 	for _, shard := range []bool{false, true} {
 		t.Run(map[bool]string{false: "object", true: "shard"}[shard], func(t *testing.T) {

@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -119,6 +120,13 @@ func (c *impl) Get(ctx context.Context, p store.Partition, key store.ContentKey)
 
 	resp, err := pc.ReadResponse(c.blobPool)
 	if err != nil {
+		if errors.Is(err, wire.ErrFrameTooLarge) {
+			hint := ""
+			if p == store.PartitionManifest {
+				hint = ". For large manifests, configure direct Store reads without cache.endpoint"
+			}
+			err = fmt.Errorf("%w (partition=%s)%s", err, p, hint)
+		}
 		return cache.CacheMiss, nil, fmt.Errorf("cache: client.Get read: %w", err)
 	}
 	healthy = true

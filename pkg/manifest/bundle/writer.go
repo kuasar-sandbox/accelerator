@@ -227,7 +227,8 @@ func (w *Writer) writeEntryLocked(name string, data []byte) (writtenEntry, error
 		entryLimit-- // every successfully written Bundle must still fit its index
 	}
 	if w.entryCount >= entryLimit {
-		return written, fmt.Errorf("manifest bundle: entry count exceeds limit %d", maxBundleEntries)
+		return written, fmt.Errorf("manifest bundle: entry count exceeds limit %d (written=%d, unique chunks=%d, manifests=%d, reserved for index=%d). Reduce bundled objects or use larger chunks when encoding",
+			maxBundleEntries, w.entryCount, len(w.chunkRecords), len(w.manifestRecords), maxBundleEntries-entryLimit)
 	}
 	if len(name) > math.MaxUint16 {
 		return written, fmt.Errorf("manifest bundle: ZIP entry name is too long")
