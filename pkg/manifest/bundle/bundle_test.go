@@ -983,6 +983,44 @@ func TestReaderRejectsMismatchedLocalHeaderBeforePayload(t *testing.T) {
 	}
 }
 
+func TestWriterEntryLimitDiagnostic(t *testing.T) {
+	salt, err := store.SaltForGeneration("G1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission := store.WriteAdmission{Generation: "G1", Salt: salt}
+	w, err := NewWriter(io.Discard, admission, WriterOptions{Refs: []string{"file://parent.bundle"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	manifest := canonicalManifestEntry(t)
+	key := store.ContentKey(sha256.Sum256(manifest.data))
+	if _, err := w.Put(ctx, admission, store.PartitionManifest, key, manifest.data); err != nil {
+		t.Fatal(err)
+	}
+	const chunks = maxBundleEntries - 4 // refs, admission, Manifest and final index
+	for i := range chunks {
+		var chunk store.ContentKey
+		binary.LittleEndian.PutUint64(chunk[:8], uint64(i+1))
+		if _, err := w.Put(ctx, admission, store.PartitionChunk, chunk, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A duplicate still fits because it does not consume a new entry.
+	if added, err := w.Put(ctx, admission, store.PartitionManifest, key, manifest.data); err != nil || added {
+		t.Fatalf("duplicate Manifest: added=%v err=%v", added, err)
+	}
+	_, err = w.Put(ctx, admission, store.PartitionChunk, store.ContentKey{}, []byte{1})
+	want := fmt.Sprintf("entry count exceeds limit %d (written=%d, unique chunks=%d, manifests=1, reserved for index=1)", maxBundleEntries, maxBundleEntries-1, chunks)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("overflow: got %v, want %q", err, want)
+	}
+	if err := w.Finalize(key); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("Finalize lost entry limit diagnostic: %v", err)
+	}
+}
+
 func TestZIP64EntryCount(t *testing.T) {
 	if testing.Short() {
 		t.Skip("ZIP64 entry-count profile test")

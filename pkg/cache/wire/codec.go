@@ -186,7 +186,7 @@ func readResponseFast(br *bufio.Reader, raw io.Reader, pool cache.BlobPool) (*Re
 		return nil, ErrFrameTooSmall
 	}
 	if totalLen > MaxFrameSize {
-		return nil, ErrFrameTooLarge
+		return nil, fmt.Errorf("%w (declared response frame=%d bytes, limit=%d bytes)", ErrFrameTooLarge, totalLen, MaxFrameSize)
 	}
 
 	resp := &Response{Status: hdr[4]}
