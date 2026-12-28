@@ -34,6 +34,9 @@ type ownedPath struct {
 }
 
 func (s *sourceSelection) excluded(name string) bool {
+	if len(s.excludes) == 0 {
+		return false
+	}
 	for p := name; p != "."; p = filepath.Dir(p) {
 		i := sort.SearchStrings(s.excludes, p)
 		if i < len(s.excludes) && s.excludes[i] == p {
@@ -142,20 +145,20 @@ func (s *sourceSelection) walk(ctx context.Context, rel string, h hash.Hash, rem
 	}
 	var entries []string
 	for {
-		batch, e := d.ReadDir(256)
+		batch, e := d.Readdirnames(256)
 		for _, entry := range batch {
-			r := filepath.Join(rel, entry.Name())
-			if s.excluded(r) {
+			// Guard the join itself. walk also calls excluded with a ready path.
+			if len(s.excludes) != 0 && s.excluded(filepath.Join(rel, entry)) {
 				continue
 			}
 			// Bound a wide directory before collecting/sorting its entry names.
-			cost := uint64(128 + 2*len(entry.Name()))
+			cost := uint64(128 + 2*len(entry))
 			if cost > *remaining {
 				d.Close()
 				return fmt.Errorf("flatten: directory index budget exceeded")
 			}
 			*remaining -= cost
-			entries = append(entries, entry.Name())
+			entries = append(entries, entry)
 		}
 		if e == io.EOF {
 			break

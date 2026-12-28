@@ -28,6 +28,7 @@ type CodecOption interface {
 }
 
 type writeOptions struct {
+	pipeline      bool
 	codec         Codec
 	codecSet      bool
 	beforeCommit  func(context.Context) error

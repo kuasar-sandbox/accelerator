@@ -120,7 +120,18 @@ func inodeHash(k inodeKey) uint64 {
 	return x ^ (x >> 31)
 }
 
+// Retain up to 64 file ranges in the existing MiB buffer so short
+// files share one parallel hash batch. Record allocation stays ordered.
+type fileRange struct {
+	rel                         string
+	actual                      fileIdentity
+	id                          erofs.NodeID
+	offset, start, want, source uint64
+}
+
 type goPlanner struct {
+	ranges                                       [64]fileRange
+	used, queued                                 uint64
 	ctx                                          context.Context
 	selection                                    *sourceSelection
 	limits                                       PlanLimits
@@ -197,6 +208,9 @@ func buildGoPlan(ctx context.Context, selection *sourceSelection, layoutPath, na
 	}
 	if got := [32]byte(h.Sum(nil)); got != selection.stamp {
 		return fmt.Errorf("flatten: selected source tree changed during planning")
+	}
+	if err := g.flushFiles(); err != nil {
+		return err
 	}
 	l, err := g.builder.Prepare(ctx, g.records)
 	if err != nil {
@@ -367,28 +381,66 @@ func (g *goPlanner) file(rel string, expected fileIdentity, id erofs.NodeID) (re
 	var source uint64
 	for offset := uint64(0); offset < actual.size; {
 		want := min(uint64(len(g.buffer)), actual.size-offset)
-		n, err := f.readAt(g.ctx, g.buffer[:want], int64(offset))
+		padded := (want + planBlockSize - 1) &^ (uint64(planBlockSize) - 1)
+		if g.used+padded > uint64(len(g.buffer)) || g.queued == uint64(len(g.ranges)) {
+			if err := g.flushFiles(); err != nil {
+				return err
+			}
+		}
+		n, err := f.readAt(g.ctx, g.buffer[g.used:g.used+want], int64(offset))
 		if err != nil || uint64(n) != want {
 			return fmt.Errorf("flatten: read selected file %s: %w", rel, errors.Join(err, io.ErrUnexpectedEOF))
 		}
-		padded := (want + planBlockSize - 1) &^ (uint64(planBlockSize) - 1)
-		clear(g.buffer[want:padded])
-		if err = g.hashBatch(int(padded / planBlockSize)); err != nil {
-			return err
+		clear(g.buffer[g.used+want : g.used+padded])
+		g.ranges[g.queued] = fileRange{rel: rel, actual: actual, id: id, offset: offset, start: g.used, want: want, source: source}
+		g.used += padded
+		g.queued++
+		if offset+want < actual.size {
+			previous := g.sourceCount
+			// A non-final range fills the whole buffer. Preserve the source ID
+			// across batches even when the first range contains only duplicates.
+			if err := g.flushFiles(); err != nil {
+				return err
+			}
+			if g.sourceCount != previous {
+				source = g.sourceCount
+			}
 		}
+		offset += want
+	}
+	actual, err = descriptorID(f.fd)
+	if err != nil {
+		return err
+	}
+	if actual != expected {
+		return fmt.Errorf("flatten: source changed while planning: %s", rel)
+	}
+	return nil
+}
+
+func (g *goPlanner) flushFiles() error {
+	if g.queued == 0 {
+		return nil
+	}
+	if err := g.hashBatch(int(g.used / planBlockSize)); err != nil {
+		return err
+	}
+	var err error
+	for _, f := range g.ranges[:g.queued] {
+		base, want, source := f.start, f.want, f.source
 		for pos := uint64(0); pos < want; pos += planBlockSize {
 			if err = g.ctx.Err(); err != nil {
 				return err
 			}
-			block := g.buffer[pos : pos+planBlockSize]
-			sum := g.sums[pos/planBlockSize]
+			block := g.buffer[base+pos : base+pos+planBlockSize]
+			sum := g.sums[(base+pos)/planBlockSize]
 			physical, ok := g.blocks.find(sum)
 			if !ok {
 				if g.records >= math.MaxUint32-1 {
 					return fmt.Errorf("flatten: EROFS block address range exceeded")
 				}
 				if source == 0 {
-					if err = g.addSource(rel, actual); err != nil {
+					if err = g.addSource(f.rel, f.actual); err != nil {
 						return err
 					}
 					source = g.sourceCount
@@ -407,7 +459,7 @@ func (g *goPlanner) file(rel string, expected fileIdentity, id erofs.NodeID) (re
 				}
 				var record [planRecordSize]byte
 				binary.LittleEndian.PutUint64(record[0:], physical*planBlockSize)
-				binary.LittleEndian.PutUint64(record[8:], offset+pos)
+				binary.LittleEndian.PutUint64(record[8:], f.offset+pos)
 				binary.LittleEndian.PutUint64(record[16:], source)
 				binary.LittleEndian.PutUint32(record[24:], length)
 				binary.LittleEndian.PutUint32(record[28:], planBlockSize-length)
@@ -417,19 +469,13 @@ func (g *goPlanner) file(rel string, expected fileIdentity, id erofs.NodeID) (re
 				}
 				g.records++
 			}
-			if err = g.builder.AddBlocks(id, physical, 1); err != nil {
+			if err = g.builder.AddBlocks(f.id, physical, 1); err != nil {
 				return err
 			}
 		}
-		offset += want
 	}
-	actual, err = descriptorID(f.fd)
-	if err != nil {
-		return err
-	}
-	if actual != expected {
-		return fmt.Errorf("flatten: source changed while planning: %s", rel)
-	}
+	clear(g.ranges[:g.queued])
+	g.used, g.queued = 0, 0
 	return nil
 }
 

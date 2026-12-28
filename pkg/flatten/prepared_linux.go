@@ -9,8 +9,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 
+	"github.com/kuasar-sandbox/accelerator/internal/tarstreamio"
 	"github.com/kuasar-sandbox/accelerator/pkg/image"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tailzip"
@@ -277,7 +279,14 @@ func (p *PreparedImage) WriteArtifact(ctx context.Context, w io.Writer, name str
 		return "", "", err
 	}
 	options = append(append([]tarstream.WriteOption(nil), options...), tarstream.WithBeforeCommit(p.validate), tarstream.WithIndexMemoryLimit(p.writerMemory))
-	return tarstream.WriteTo(ctx, w, name, p.source, options...)
+	// Plan data is a lower bound on packed bytes. Once it reaches the
+	// pipeline threshold, leave the second P to the ordered digest.
+	// begin serializes writes, including a later WriteRaw on this plan.
+	if runtime.GOMAXPROCS(0) == 2 && p.plan.dataLength >= tarstreamio.MinPipelineBytes {
+		p.plan.serialVerify = true
+		defer func() { p.plan.serialVerify = false }()
+	}
+	return tarstream.WriteTo(ctx, tarstreamio.PipelinedWriter{Writer: w}, name, p.source, options...)
 }
 
 // WriteRaw is the explicit raw EROFS+runtime-config API. It uses exactly the
