@@ -47,7 +47,7 @@ func WriteTo(ctx context.Context, w io.Writer, name string, src sparse.Source, o
 
 	if dst, ok := w.(tarstreamio.PipelinedWriter); ok {
 		w = dst.Writer
-		opts.pipeline = plan.packedSize >= 4*copyBufSize && runtime.GOMAXPROCS(0) > 1
+		opts.pipeline = plan.packedSize >= tarstreamio.MinPipelineBytes && runtime.GOMAXPROCS(0) > 1
 	}
 	output, err := plan.output(opts)
 	if err != nil {
@@ -414,6 +414,8 @@ func emitPlan(ctx context.Context, w io.Writer, plan *writePlan, src sparse.Sour
 	if declared == nil {
 		identity = plan.accumulator(ctx)
 		if opts.pipeline {
+			// Keep the synchronous path's rejection of a short payload write.
+			payloadWriter = io.MultiWriter(w)
 			async = identity
 		} else {
 			payloadWriter = io.MultiWriter(w, identity)

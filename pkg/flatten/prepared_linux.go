@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 
 	"github.com/kuasar-sandbox/accelerator/internal/tarstreamio"
@@ -278,6 +279,13 @@ func (p *PreparedImage) WriteArtifact(ctx context.Context, w io.Writer, name str
 		return "", "", err
 	}
 	options = append(append([]tarstream.WriteOption(nil), options...), tarstream.WithBeforeCommit(p.validate), tarstream.WithIndexMemoryLimit(p.writerMemory))
+	// Plan data is a lower bound on packed bytes. Once it reaches the
+	// pipeline threshold, leave the second P to the ordered digest.
+	// begin serializes writes, including a later WriteRaw on this plan.
+	if runtime.GOMAXPROCS(0) == 2 && p.plan.dataLength >= tarstreamio.MinPipelineBytes {
+		p.plan.serialVerify = true
+		defer func() { p.plan.serialVerify = false }()
+	}
 	return tarstream.WriteTo(ctx, tarstreamio.PipelinedWriter{Writer: w}, name, p.source, options...)
 }
 

@@ -103,3 +103,56 @@ func TestParallelChunkCorruption(t *testing.T) {
 		})
 	}
 }
+
+func TestParallelArtifactIdentity(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	root := t.TempDir()
+	data := make([]byte, 2*planReadBatch+73)
+	rand.New(rand.NewSource(271)).Read(data)
+	if err := os.WriteFile(filepath.Join(root, "payload"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	p, err := PrepareDir(ctx, root, Options{TmpDir: t.TempDir()}, DirOptions{ConfigJSON: []byte(`{"Env":["MODE=test"]}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := p.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	var first []byte
+	var firstScheme, firstID string
+	for i, n := range []int{1, 2, 3, 8, 1} {
+		runtime.GOMAXPROCS(n)
+		var out bytes.Buffer
+		scheme, id, err := p.WriteArtifact(ctx, &out, "image")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first == nil {
+			first, firstScheme, firstID = out.Bytes(), scheme, id
+		} else if scheme != firstScheme || id != firstID || !bytes.Equal(first, out.Bytes()) {
+			t.Fatalf("GOMAXPROCS=%d: artifact or identity changed", n)
+		}
+		if p.plan.serialVerify || (p.plan.verify != nil) != (i >= 2) {
+			t.Fatalf("GOMAXPROCS=%d: unexpected verification state after write %d", n, i)
+		}
+	}
+}
+
+func TestParallelVerificationWorkspace(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2))
+	p, _, _, _ := makePlanFixture(t, false)
+	buf := make([]byte, 16*planBlockSize)
+	for _, blocks := range []int{15, 16} {
+		b := buf[:blocks*planBlockSize]
+		if n, err := p.ReadAt(context.Background(), b, p.dataStart); err != nil || n != len(b) {
+			t.Fatal(n, err)
+		}
+		if (p.verify != nil) != (blocks == 16) {
+			t.Fatalf("unexpected workspace for %d blocks", blocks)
+		}
+	}
+}

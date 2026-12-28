@@ -95,6 +95,88 @@ func TestPipelinedHashFailure(t *testing.T) {
 		if err := plan.copyPayload(ctx, io.Discard, src, acc); !errors.Is(err, io.ErrShortWrite) {
 			t.Fatalf("hash failure: %v", err)
 		}
+		if n == 0 && src.read > 2*copyBufSize {
+			t.Fatalf("read %d bytes after early hash failure", src.read)
+		}
 		src.read = 0
+	}
+}
+
+type shortPayloadWriter struct {
+	bytes.Buffer
+}
+
+func (w *shortPayloadWriter) Write(b []byte) (int, error) {
+	if len(b) == copyBufSize {
+		b = b[:len(b)-1]
+	}
+	return w.Buffer.Write(b)
+}
+
+func TestPipelinedShortPayload(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
+	for _, size := range []uint64{4*copyBufSize - 1, 4 * copyBufSize, 4*copyBufSize + 1} {
+		for _, pipeline := range []bool{false, true} {
+			var dst shortPayloadWriter
+			var w io.Writer = &dst
+			if pipeline {
+				w = tarstreamio.PipelinedWriter{Writer: w}
+			}
+			src := &commitSource{size: size, kind: sparse.Data}
+			scheme, id, err := WriteTo(context.Background(), w, "test", src, WithBeforeCommit(func(context.Context) error {
+				t.Errorf("size %d, pipeline %v: commit after a short write", size, pipeline)
+				return nil
+			}))
+			if !errors.Is(err, io.ErrShortWrite) || scheme != "" || id != "" || bytes.Contains(dst.Bytes(), []byte(DigestMarkerPrefix)) {
+				t.Errorf("size %d, pipeline %v: got %q %q %v", size, pipeline, scheme, id, err)
+			}
+		}
+	}
+}
+
+func TestPipelinedCodecAndIdentityCheck(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
+	ctx := context.Background()
+	codec := WithCodec(&optionTestCodec{}, true)
+	veto := errors.New("identity rejected")
+	for _, reject := range []bool{false, true} {
+		var out bytes.Buffer
+		src := &commitSource{size: 5*copyBufSize + 19, kind: sparse.Data}
+		calls := 0
+		check := WithIdentityCheck(func([32]byte) error {
+			calls++
+			if reject {
+				return veto
+			}
+			return nil
+		})
+		scheme, id, err := WriteTo(ctx, tarstreamio.PipelinedWriter{Writer: &out}, "test", src, codec, check)
+		if calls != 1 || src.read != src.size {
+			t.Fatalf("calls = %d, consumed %d/%d", calls, src.read, src.size)
+		}
+		buf := make([]byte, src.size)
+		if reject {
+			if !errors.Is(err, veto) || scheme != "" || id != "" {
+				t.Fatalf("failed identity check returned %q %q %v", scheme, id, err)
+			}
+			r, _, e := SourceFrom(readerOnly{bytes.NewReader(out.Bytes())}, "test", codec)
+			if e == nil {
+				_, e = r.ReadAt(ctx, buf, 0)
+			}
+			if e == nil {
+				t.Fatal("receiver accepted incomplete output")
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, _, err := SourceAt(bytes.NewReader(out.Bytes()), int64(out.Len()), "test", codec, WithExpectedDigest(scheme, id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := r.ReadAt(ctx, buf, 0); err != nil || n != len(buf) || !bytes.Equal(buf, bytes.Repeat([]byte{'a'}, len(buf))) {
+			t.Fatalf("codec round trip: %d bytes, %v", n, err)
+		}
 	}
 }

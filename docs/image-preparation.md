@@ -208,8 +208,19 @@ at most two workers bounded by `GOMAXPROCS`. All workers join before buffer reus
 or cancellation cleanup. Deduplication and layout allocation remain sequential.
 An adjacent block can reuse a full SHA-256 only after comparing all 4096 bytes;
 worker count does not change block identities or output order.
-The planner packs up to 64 file ranges into the same buffer so small files can share a hash batch. During emission, aligned runs of 16 to 64 complete blocks can be verified by two workers using a private 256 KiB buffer. The caller receives a batch only after both workers have finished successfully.
-For tarstream exports with at least 1 MiB of packed data and GOMAXPROCS above one, flatten alternates between two 256 KiB buffers. One extra goroutine computes the ordered digest while the next buffer is filled. It finishes before source validation and the digest marker. This adds one 256 KiB buffer and no scratch files.
+The planner packs up to 64 file ranges into the existing buffer. This lets
+small files share one hash batch. During emission the plan reader can verify
+16–64 aligned full blocks at a time on two workers. The first such batch
+allocates a reusable 256 KiB buffer and 64 records. The reader delivers the
+batch only after both workers succeed.
+
+With at least 1 MiB of packed data and GOMAXPROCS above one, flatten alternates
+between two 256 KiB buffers. A single goroutine computes the ordered tarstream
+digest while the producer fills the other buffer. It finishes before final
+source validation and the digest marker. This costs one extra 256 KiB buffer
+and no scratch files. With exactly two Go execution slots and at least 1 MiB
+of planned data blocks, artifact export verifies blocks serially to leave
+one slot for the digest. Raw output has no digest worker.
 
 ### Admission limits and conversion compatibility
 

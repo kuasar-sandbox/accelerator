@@ -90,7 +90,12 @@ type erofsPlan struct {
 	recordPage                         [64 << 10]byte
 	recordPageStart                    uint64
 	recordPageValid                    int
-	// Charged within the second MiB of plan reader workspace.
+	verify                             *verifyWorkspace
+	serialVerify                       bool // A large artifact's digest is using the other P.
+}
+
+// Charged within the second MiB of plan reader workspace on first use.
+type verifyWorkspace struct {
 	pending [verifyBlocks * planBlockSize]byte
 	checks  [verifyBlocks]chunkRecord
 }
@@ -451,13 +456,13 @@ func (p *erofsPlan) ReadAt(ctx context.Context, b []byte, off uint64) (int, erro
 			continue
 		}
 		rel := pos - p.dataStart
-		if rel%planBlockSize == 0 && runtime.GOMAXPROCS(0) >= 2 {
+		if !p.serialVerify && rel%planBlockSize == 0 && runtime.GOMAXPROCS(0) >= 2 {
 			blocks := min(uint64(verifyBlocks), min(want-uint64(n), p.dataLength-rel)/planBlockSize)
 			if blocks >= 16 {
 				if err := p.verifyBatch(ctx, rel/planBlockSize, int(blocks)); err != nil {
 					return n, err
 				}
-				n += copy(b[n:], p.pending[:blocks*planBlockSize])
+				n += copy(b[n:], p.verify.pending[:blocks*planBlockSize])
 				continue
 			}
 		}
@@ -488,6 +493,9 @@ const verifyBlocks = 64
 // A single reader owns the cursor and descriptors. Workers only access
 // immutable copies of the source bytes and records. Publish after joining.
 func (p *erofsPlan) verifyBatch(ctx context.Context, first uint64, count int) error {
+	if p.verify == nil {
+		p.verify = new(verifyWorkspace)
+	}
 	for i := 0; i < count; i++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -500,8 +508,8 @@ func (p *erofsPlan) verifyBatch(ctx context.Context, first uint64, count int) er
 		if err != nil {
 			return err
 		}
-		p.checks[i] = rec
-		dst := p.pending[i*planBlockSize : (i+1)*planBlockSize]
+		p.verify.checks[i] = rec
+		dst := p.verify.pending[i*planBlockSize : (i+1)*planBlockSize]
 		clear(dst[copy(dst, data):])
 	}
 	check := func(lo, hi int) error {
@@ -509,9 +517,9 @@ func (p *erofsPlan) verifyBatch(ctx context.Context, first uint64, count int) er
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			rec := p.checks[i]
+			rec := p.verify.checks[i]
 			start := i * planBlockSize
-			if sha256.Sum256(p.pending[start:start+int(rec.length)]) != rec.digest {
+			if sha256.Sum256(p.verify.pending[start:start+int(rec.length)]) != rec.digest {
 				return fmt.Errorf("flatten: source chunk digest mismatch for %q", p.files[rec.source-1].name)
 			}
 		}
