@@ -140,16 +140,17 @@ func deriveMasks(minSize, avgSize, maxSize uint32) cdcMasks {
 // are zero, IsZero is set to true and Data is nil.
 func chunkCDC(r io.Reader, minSize, avgSize, maxSize uint32, cb Callback) error {
 	masks := deriveMasks(minSize, avgSize, maxSize)
-	// buf holds buffered input data; pending[0:pendingN] is the unconsumed portion.
 	buf := make([]byte, readBufSize+int(maxSize))
-	pendingN := 0
+	pending := buf[:0]
 	fileOffset := uint64(0)
 	eof := false
 
 	for {
-		// Fill the buffer if we have room and haven't hit EOF.
-		if !eof && pendingN < int(maxSize) {
-			n, err := io.ReadAtLeast(r, buf[pendingN:], 1)
+		// Compact only on refill. Sliding the tail after every cut would
+		// repeatedly move the same bytes for small target chunk sizes.
+		if !eof && len(pending) < int(maxSize) {
+			used := copy(buf, pending)
+			n, err := io.ReadAtLeast(r, buf[used:], 1)
 			if err != nil {
 				if err == io.EOF || err == io.ErrUnexpectedEOF {
 					eof = true
@@ -157,29 +158,24 @@ func chunkCDC(r io.Reader, minSize, avgSize, maxSize uint32, cb Callback) error 
 					return err
 				}
 			}
-			pendingN += n
+			pending = buf[:used+n]
 		}
 
 		// Nothing left to process.
-		if pendingN == 0 {
+		if len(pending) == 0 {
 			return nil
 		}
 
-		// Determine the chunk boundary within buf[0:pendingN].
-		limit := pendingN
-		if limit > int(maxSize) {
-			limit = int(maxSize)
-		}
-
-		cutPoint := cdcCutPoint(buf[:limit], minSize, avgSize, maxSize, masks)
+		limit := min(len(pending), int(maxSize))
+		cutPoint := cdcCutPoint(pending[:limit], minSize, avgSize, maxSize, masks)
 
 		// Detect zero chunk.
-		isZero := isAllZero(buf[:cutPoint])
+		isZero := isAllZero(pending[:cutPoint])
 
 		var data []byte
 		if !isZero {
 			data = make([]byte, cutPoint)
-			copy(data, buf[:cutPoint])
+			copy(data, pending[:cutPoint])
 		}
 
 		if err := cb(ChunkResult{
@@ -193,12 +189,7 @@ func chunkCDC(r io.Reader, minSize, avgSize, maxSize uint32, cb Callback) error 
 
 		fileOffset += uint64(cutPoint)
 
-		// Slide the buffer: move unconsumed bytes to front.
-		remaining := pendingN - cutPoint
-		if remaining > 0 {
-			copy(buf, buf[cutPoint:pendingN])
-		}
-		pendingN = remaining
+		pending = pending[cutPoint:]
 	}
 }
 
