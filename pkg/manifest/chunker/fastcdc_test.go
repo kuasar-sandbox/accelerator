@@ -2,8 +2,10 @@ package chunker
 
 import (
 	"bytes"
+	"io"
 	"math/rand"
 	"testing"
+	"testing/iotest"
 )
 
 func TestCDCRefillPreservesChunks(t *testing.T) {
@@ -59,6 +61,55 @@ func BenchmarkCDCRefill(b *testing.B) {
 				if err := chunkCDC(bytes.NewReader(input), tc.avg/4, tc.avg, tc.avg*2, func(ChunkResult) error { return nil }); err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+type stalledCDCReader struct{ calls int }
+
+func (r *stalledCDCReader) Read([]byte) (int, error) {
+	r.calls++
+	if r.calls > 100 {
+		return 0, io.EOF // bound the test even if the reader stops detecting stalls
+	}
+	return 0, nil
+}
+
+func TestCDCShortReadTail(t *testing.T) {
+	input := bytes.Repeat([]byte{0x31}, 3*4096+17)
+	// Return EOF alongside bytes on the last short read.
+	r := iotest.DataErrReader(io.MultiReader(bytes.NewReader(input[:4096]), bytes.NewReader(input[4096:])))
+	calls := 0
+	err := chunkCDC(r, 16<<10, 64<<10, 128<<10, func(c ChunkResult) error {
+		calls++
+		if c.Offset != 0 || !bytes.Equal(c.Data, input) {
+			t.Errorf("unexpected tail at %d of size %d", c.Offset, c.Size)
+		}
+		return nil
+	})
+	if err != nil || calls != 1 {
+		t.Fatalf("got %d callbacks and %v, want one complete tail", calls, err)
+	}
+}
+
+func TestCDCRefillErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		r    io.Reader
+		want error
+	}{
+		{"truncated", io.MultiReader(bytes.NewReader([]byte{1}), iotest.ErrReader(io.ErrUnexpectedEOF)), io.ErrUnexpectedEOF},
+		{"full window with error", iotest.DataErrReader(io.MultiReader(bytes.NewReader(make([]byte, 64<<10)), iotest.ErrReader(io.ErrUnexpectedEOF))), io.ErrUnexpectedEOF},
+		{"no progress", &stalledCDCReader{}, io.ErrNoProgress},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := chunkCDC(tc.r, 8<<10, 32<<10, 64<<10, func(c ChunkResult) error {
+				t.Fatalf("unexpected callback for %d bytes", c.Size)
+				return nil
+			})
+			if err != tc.want {
+				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
 		})
 	}
