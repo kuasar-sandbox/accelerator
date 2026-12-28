@@ -14,7 +14,9 @@ import (
 	"math"
 	"os"
 	"path"
+	"runtime"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
@@ -88,6 +90,9 @@ type erofsPlan struct {
 	recordPage                         [64 << 10]byte
 	recordPageStart                    uint64
 	recordPageValid                    int
+	// Charged within the second MiB of plan reader workspace.
+	pending [verifyBlocks * planBlockSize]byte
+	checks  [verifyBlocks]chunkRecord
 }
 
 func openPlan(ctx context.Context, root, layout, name string, limits PlanLimits) (_ *erofsPlan, retErr error) {
@@ -446,6 +451,16 @@ func (p *erofsPlan) ReadAt(ctx context.Context, b []byte, off uint64) (int, erro
 			continue
 		}
 		rel := pos - p.dataStart
+		if rel%planBlockSize == 0 && runtime.GOMAXPROCS(0) >= 2 {
+			blocks := min(uint64(verifyBlocks), min(want-uint64(n), p.dataLength-rel)/planBlockSize)
+			if blocks >= 16 {
+				if err := p.verifyBatch(ctx, rel/planBlockSize, int(blocks)); err != nil {
+					return n, err
+				}
+				n += copy(b[n:], p.pending[:blocks*planBlockSize])
+				continue
+			}
+		}
 		rec, err := p.record(rel / planBlockSize)
 		if err != nil {
 			return n, err
@@ -468,7 +483,60 @@ func (p *erofsPlan) ReadAt(ctx context.Context, b []byte, off uint64) (int, erro
 	return n, nil
 }
 
+const verifyBlocks = 64
+
+// A single reader owns the cursor and descriptors. Workers only access
+// immutable copies of the source bytes and records. Publish after joining.
+func (p *erofsPlan) verifyBatch(ctx context.Context, first uint64, count int) error {
+	for i := 0; i < count; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rec, err := p.record(first + uint64(i))
+		if err != nil {
+			return err
+		}
+		data, err := p.loadChunk(ctx, rec)
+		if err != nil {
+			return err
+		}
+		p.checks[i] = rec
+		dst := p.pending[i*planBlockSize : (i+1)*planBlockSize]
+		clear(dst[copy(dst, data):])
+	}
+	check := func(lo, hi int) error {
+		for i := lo; i < hi; i++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			rec := p.checks[i]
+			start := i * planBlockSize
+			if sha256.Sum256(p.pending[start:start+int(rec.length)]) != rec.digest {
+				return fmt.Errorf("flatten: source chunk digest mismatch for %q", p.files[rec.source-1].name)
+			}
+		}
+		return nil
+	}
+	var group sync.WaitGroup
+	var second error
+	group.Go(func() { second = check(count/2, count) })
+	firstErr := check(0, count/2)
+	group.Wait()
+	return errors.Join(firstErr, second, ctx.Err())
+}
+
 func (p *erofsPlan) chunk(ctx context.Context, rec chunkRecord) ([]byte, error) {
+	data, err := p.loadChunk(ctx, rec)
+	if err != nil {
+		return nil, err
+	}
+	if sha256.Sum256(data) != rec.digest {
+		return nil, fmt.Errorf("flatten: source chunk digest mismatch for %q", p.files[rec.source-1].name)
+	}
+	return data, nil
+}
+
+func (p *erofsPlan) loadChunk(ctx context.Context, rec chunkRecord) ([]byte, error) {
 	f := p.files[rec.source-1]
 	if p.currentID != rec.source {
 		if p.current != nil {
@@ -505,11 +573,7 @@ func (p *erofsPlan) chunk(ctx context.Context, rec chunkRecord) ([]byte, error) 
 		p.dataValid = n
 	}
 	start := rec.offset - p.dataStartOffset
-	data := p.data[start : start+uint64(rec.length)]
-	if sha256.Sum256(data) != rec.digest {
-		return nil, fmt.Errorf("flatten: source chunk digest mismatch for %q", f.name)
-	}
-	return data, nil
+	return p.data[start : start+uint64(rec.length)], nil
 }
 
 func (p *erofsPlan) Close() error {

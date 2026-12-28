@@ -59,7 +59,7 @@ func Prepare(ctx context.Context, name string, src sparse.Source, indexMemory ui
 			return nil, err
 		}
 		acc := plan.accumulator(ctx)
-		if err := plan.copyPayload(ctx, acc, src); err != nil {
+		if err := plan.copyPayload(ctx, acc, src, nil); err != nil {
 			return nil, err
 		}
 		measured, err := acc.finish(name, p.size, boundary)

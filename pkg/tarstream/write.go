@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/kuasar-sandbox/accelerator/internal/tarstreamio"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 )
 
@@ -43,6 +45,10 @@ func WriteTo(ctx context.Context, w io.Writer, name string, src sparse.Source, o
 		return "", "", err
 	}
 
+	if dst, ok := w.(tarstreamio.PipelinedWriter); ok {
+		w = dst.Writer
+		opts.pipeline = plan.packedSize >= 4*copyBufSize && runtime.GOMAXPROCS(0) > 1
+	}
 	output, err := plan.output(opts)
 	if err != nil {
 		return "", "", err
@@ -371,13 +377,26 @@ func (p *writePlan) accumulator(ctx context.Context) *identityAccumulator {
 	)
 }
 
-func (p *writePlan) copyPayload(ctx context.Context, w io.Writer, src sparse.Source) error {
+func (p *writePlan) copyPayload(ctx context.Context, w io.Writer, src sparse.Source, async *identityAccumulator) (err error) {
 	if len(p.extents) == 0 {
 		return nil
 	}
-	buf := make([]byte, copyBufSize)
+	out := payloadCopy{dst: w, buf: make([]byte, copyBufSize)}
+	if async != nil {
+		out.spare = make([]byte, copyBufSize)
+		out.jobs = make(chan []byte)
+		out.done = make(chan struct{})
+		go out.hash(async)
+		defer func() {
+			close(out.jobs)
+			<-out.done
+			if err == nil {
+				err = out.err
+			}
+		}()
+	}
 	for _, e := range p.extents {
-		if err := copyExtent(ctx, w, src, e, p.name, buf); err != nil {
+		if err := copyExtent(ctx, &out, src, e, p.name); err != nil {
 			return err
 		}
 	}
@@ -391,12 +410,16 @@ func emitPlan(ctx context.Context, w io.Writer, plan *writePlan, src sparse.Sour
 		return [32]byte{}, err
 	}
 	payloadWriter := w
-	var identity *identityAccumulator
+	var identity, async *identityAccumulator
 	if declared == nil {
 		identity = plan.accumulator(ctx)
-		payloadWriter = io.MultiWriter(w, identity)
+		if opts.pipeline {
+			async = identity
+		} else {
+			payloadWriter = io.MultiWriter(w, identity)
+		}
 	}
-	if err := plan.copyPayload(ctx, payloadWriter, src); err != nil {
+	if err := plan.copyPayload(ctx, payloadWriter, src, async); err != nil {
 		return [32]byte{}, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -457,12 +480,46 @@ var (
 	zeroBlock2 [1024]byte
 )
 
+// The unbuffered handoff gives the worker exclusive access to the filled
+// buffer. It can accept the next chunk only after releasing the previous one.
+type payloadCopy struct {
+	dst        io.Writer
+	buf, spare []byte
+	jobs       chan []byte
+	done       chan struct{}
+	err        error // read only after done closes
+}
+
+func (c *payloadCopy) hash(identity *identityAccumulator) {
+	defer close(c.done)
+	for data := range c.jobs {
+		if c.err = writeFull(identity, data); c.err != nil {
+			return
+		}
+	}
+}
+
+func (c *payloadCopy) emit(chunk []byte) error {
+	if err := writeFull(c.dst, chunk); err != nil {
+		return err
+	}
+	if c.jobs != nil {
+		select {
+		case c.jobs <- chunk:
+			c.buf, c.spare = c.spare, c.buf
+		case <-c.done:
+			return c.err
+		}
+	}
+	return nil
+}
+
 // copyExtent writes the logical bytes of one data extent: Data runs
 // are read from src, Zero runs are synthesized without a read. A
 // short or failing source is a hard error — the header size is
 // already committed, so the stream must fail loudly rather than be
 // silently corrupt.
-func copyExtent(ctx context.Context, w io.Writer, src sparse.Source, e extent, name string, buf []byte) error {
+func copyExtent(ctx context.Context, out *payloadCopy, src sparse.Source, e extent, name string) error {
 	off, end := uint64(e.Offset), uint64(e.Offset+e.Size)
 	for off < end {
 		run, err := src.RunAt(off, end-off)
@@ -483,11 +540,11 @@ func copyExtent(ctx context.Context, w io.Writer, src sparse.Source, e extent, n
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			n := len(buf)
+			n := len(out.buf)
 			if rest := runEnd - off; rest < uint64(n) {
 				n = int(rest)
 			}
-			chunk := buf[:n]
+			chunk := out.buf[:n]
 			if kind == sparse.Zero {
 				clear(chunk)
 			} else if m, err := run.ReadAt(ctx, chunk, off-run.Offset()); err != nil {
@@ -495,7 +552,7 @@ func copyExtent(ctx context.Context, w io.Writer, src sparse.Source, e extent, n
 			} else if m != n {
 				return fmt.Errorf("%s: source returned invalid length %d for %d bytes @ %d", name, m, n, off)
 			}
-			if err := writeFull(w, chunk); err != nil {
+			if err := out.emit(chunk); err != nil {
 				return err
 			}
 			off += uint64(n)
