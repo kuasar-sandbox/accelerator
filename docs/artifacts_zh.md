@@ -337,19 +337,31 @@ on-demand 时不再准入新的 prefetch,且每个 Fetcher 最多一个 prefetch
 途。已开始的 prefetch 不抢占,可与后来到达的 on-demand 短暂重叠。不同
 Fetcher 相互独立,调度器不创建后台 goroutine,也不拥有底层 Getter 生命周期。
 
-每个 manifest Stream 内部维护独立的解密 chunk cache,仅服务 on-demand 部分读。
+每个 manifest Stream 内部维护独立的 chunk 读取缓存,仅服务 on-demand 部分读。
 cache key 包含 `CiphertextHash`、chunk decrypt key 和 plaintext size,因此同一
 Stream 内重复物理内容可以复用,不同密钥或逻辑大小不会错误别名。cache 同时受
 `32 entries` 和 `32 MiB` 两个硬预算约束,按 LRU 淘汰;entry 自最后一次命中起空闲
 `5s` 后过期。每个 Stream 只保留一个指向最早到期 entry 的 timer,即使后续没有
 读请求也会主动回收陈旧数据,不为每个 entry 创建 timer 或常驻扫描 goroutine。
 
-同一 cache key 的并发 miss 合并为一次 Get、按策略执行的 SHA-256 校验、解密和可选 Snappy
-decode,不同 key 仍可并行加载。加载失败不进入 cache;等待者如果自身 context 仍有效会重新尝试,不会
-永久继承首个加载者的取消。partial miss 只分配一个 plaintext-sized cache buffer,
-在 immutable Blob 仍存活时直接写入该 buffer；不复制或修改 ciphertext。淘汰、TTL
-到期和 `Close()` 都会清零明文;正在复制
-的 entry 先从 LRU 移除,待最后一个 reader 释放后再清零。
+同一缓存键的并发未命中共享一次 Get 和配置要求的 SHA-256 校验，不同键可并行加载。
+加载失败时不缓存结果。首个加载者取消后，仍有有效 context 的等待者可以重试。
+
+如果新增条目会超出任一缓存上限，支持范围解密的解密器可以将 AES RAW 块中请求的部分直接写入调用方的缓冲区。
+请求须从块首之后开始，长度最多为 4 KiB，且不超过块大小的八分之一。
+Getter 仍返回完整密文。启用内容校验时，校验范围仍为整个对象。
+顺序扫描从每块的首字节开始读取时，沿用整块解密路径。
+
+缓存可保留只读 RAW Blob。密文与明文共用条目数量、字节额度和空闲到期策略。
+RAW 条目计入格式字节。额度只统计驻留对象的长度，底层缓冲池可能分配更大的内存，
+已淘汰的对象也可能仍有读者。分段 Blob、需要淘汰多项才能容纳的新块和替换频繁复用条目时的请求沿用整块解密路径。
+
+命中 RAW 条目时，按完整缓存键复用原 Blob，省去再次获取和校验。
+入缓存后第四次命中时，由一个读者解密整块并用明文替换原条目。其他读者可以继续读取原密文。
+若解密期间原条目已被淘汰，则丢弃解密结果。最后一个读者释放后，在缓存锁外释放 Blob。
+
+整块准入时分配一份与明文等长的缓冲区，写入期间保持只读 Blob 存活，不复制或修改密文。
+淘汰、到期及 `Close()` 时清零明文。若条目仍有读者，先从 LRU 移除，在最后一个读者释放后清零。
 
 冷态完整物理 chunk 读取保持直通路径,避免一次性顺序扫描污染 cache;已有 cache
 命中仍可服务完整读取。单个 plaintext chunk 超过 `32 MiB` 时同样直通且不准入。
@@ -365,9 +377,8 @@ encode/decode 分别有独立的 `max(1, GOMAXPROCS)` CPU slot、192 MiB active 
 retained buffer 为 2 MiB,异常大 buffer 用后丢弃。slot 和 weighted byte admission
 都响应调用方 context；RAW 读取不获取 decode slot。没有后台 goroutine。
 
-`Prefetch` 仍只执行完整物理 chunk 的 cache Get 并立即 Release,不校验、解密或
-填充上述明文 cache。因此 Prefetch 与 on-demand ReadAt 可以各自产生 Get,而重复
-的 on-demand 部分读由 Stream 内部合并和复用。
+`Prefetch` 只对完整物理块执行缓存 Get 并立即 Release，不校验、解密或填充明文缓存。
+Prefetch 和按需 ReadAt 可能分别发起一次 Get。
 
 ### 来源选择与惰性恢复
 
