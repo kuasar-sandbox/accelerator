@@ -113,7 +113,7 @@ func canonicalCentralHeader(entry sparseZIPEntry) []byte {
 	uncompressedSize := entry.size
 	localOffset := uint32(entry.headerOffset)
 	if entry.headerOffset >= math.MaxUint32 {
-		// Match archive/zip.Writer: a large Local Header offset causes all
+		// In the Bundle profile, a large Local Header offset causes all
 		// three ZIP64 values (two sizes plus offset) to be emitted.
 		compressedSize = math.MaxUint32
 		uncompressedSize = math.MaxUint32
@@ -139,6 +139,46 @@ func canonicalCentralHeader(entry sparseZIPEntry) []byte {
 	copy(header[46:46+len(entry.name)], entry.name)
 	copy(header[46+len(entry.name):], extra)
 	return header
+}
+
+func TestBundleWriterZIP64Boundaries(t *testing.T) {
+	for _, off := range []uint64{math.MaxUint32 - 1, math.MaxUint32, math.MaxUint32 + 1} {
+		entry := writtenEntry{headerOffset: off, size: 512, crc32: 0x12345678}
+		got := appendCentralHeader(nil, "chunk", entry)
+		want := canonicalCentralHeader(sparseZIPEntry{
+			name: "chunk", headerOffset: off, size: entry.size, checksum: entry.crc32,
+		})
+		if !bytes.Equal(got, want) {
+			t.Fatalf("central header at %d = %x, want %x", off, got, want)
+		}
+	}
+	for _, tc := range []struct {
+		count, size, offset uint64
+		zip64               bool
+	}{
+		{math.MaxUint16 - 1, 123, math.MaxUint32 - 1, false},
+		{math.MaxUint16, 123, 456, true},
+		{1, math.MaxUint32, 456, true},
+		{1, 123, math.MaxUint32, true},
+	} {
+		tail := appendDirectoryEnd(nil, tc.count, tc.size, tc.offset)
+		if !tc.zip64 {
+			if len(tail) != zipDirectoryEndSize {
+				t.Fatalf("unexpected ZIP64 tail for %+v", tc)
+			}
+			continue
+		}
+		if len(tail) != 56+20+zipDirectoryEndSize ||
+			!bytes.Equal(tail[len(tail)-14:len(tail)-2], bytes.Repeat([]byte{0xff}, 12)) {
+			t.Fatalf("missing full ZIP64 sentinels for %+v: %x", tc, tail)
+		}
+		le := binary.LittleEndian
+		if le.Uint64(tail[24:]) != tc.count || le.Uint64(tail[32:]) != tc.count ||
+			le.Uint64(tail[40:]) != tc.size || le.Uint64(tail[48:]) != tc.offset ||
+			le.Uint64(tail[64:]) != tc.offset+tc.size {
+			t.Fatalf("incorrect ZIP64 values for %+v: %x", tc, tail)
+		}
+	}
 }
 
 func (r *blockingRangeReaderAt) ReadAt(dst []byte, offset int64) (int, error) {
