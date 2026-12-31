@@ -1,7 +1,7 @@
 package bundle
 
 import (
-	"archive/zip"
+	"bufio"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -28,7 +28,8 @@ type WriterOptions struct {
 type Writer struct {
 	mu sync.Mutex
 
-	zip             *zip.Writer
+	dst             *bufio.Writer
+	directory       []byte
 	admission       store.WriteAdmission
 	objects         map[string]writtenObject
 	manifests       map[store.ContentKey]struct{}
@@ -83,7 +84,7 @@ func NewWriter(dst io.Writer, admission store.WriteAdmission, opts WriterOptions
 		concurrency = 1
 	}
 	w := &Writer{
-		zip:         zip.NewWriter(dst),
+		dst:         bufio.NewWriter(dst),
 		admission:   admission,
 		objects:     make(map[string]writtenObject),
 		manifests:   make(map[store.ContentKey]struct{}),
@@ -92,12 +93,10 @@ func NewWriter(dst io.Writer, admission store.WriteAdmission, opts WriterOptions
 	}
 	if len(refsPayload) != 0 {
 		if _, err := w.writeEntryLocked(refsName, refsPayload); err != nil {
-			_ = w.zip.Close()
 			return nil, err
 		}
 	}
 	if _, err := w.writeEntryLocked(admissionName(admission), nil); err != nil {
-		_ = w.zip.Close()
 		return nil, err
 	}
 	w.metadataEnd = w.nextOffset
@@ -233,7 +232,7 @@ func (w *Writer) writeEntryLocked(name string, data []byte) (writtenEntry, error
 	if len(name) > math.MaxUint16 {
 		return written, fmt.Errorf("manifest bundle: ZIP entry name is too long")
 	}
-	if uint64(len(data)) > math.MaxUint32 {
+	if uint64(len(data)) >= math.MaxUint32 {
 		return written, fmt.Errorf("manifest bundle: ZIP entry %q exceeds 32-bit object size", name)
 	}
 	headerSize := uint64(zipLocalHeaderFixedSize + len(name))
@@ -245,35 +244,14 @@ func (w *Writer) writeEntryLocked(name string, data []byte) (writtenEntry, error
 	if err != nil {
 		return written, fmt.Errorf("manifest bundle: ZIP entry %q data range overflows", name)
 	}
-	size := uint64(len(data))
-	checksum := crc32.ChecksumIEEE(data)
-	header := &zip.FileHeader{
-		Name:               name,
-		Method:             zip.Store,
-		CreatorVersion:     45,
-		ReaderVersion:      45,
-		CRC32:              checksum,
-		CompressedSize64:   size,
-		UncompressedSize64: size,
+	written = writtenEntry{headerOffset: w.nextOffset, dataOffset: dataOffset, size: uint32(len(data)), crc32: crc32.ChecksumIEEE(data)}
+	if err := writeLocalHeader(w.dst, name, written); err != nil {
+		return writtenEntry{}, fmt.Errorf("manifest bundle: create ZIP entry %q: %w", name, err)
 	}
-	entry, err := w.zip.CreateRaw(header)
-	if err != nil {
-		return written, fmt.Errorf("manifest bundle: create ZIP entry %q: %w", name, err)
+	if _, err := w.dst.Write(data); err != nil {
+		return writtenEntry{}, fmt.Errorf("manifest bundle: write ZIP entry %q: %w", name, err)
 	}
-	if len(data) == 0 {
-		written = writtenEntry{headerOffset: w.nextOffset, dataOffset: dataOffset, size: uint32(size), crc32: checksum}
-		w.nextOffset = nextOffset
-		w.entryCount++
-		return written, nil
-	}
-	n, err := entry.Write(data)
-	if err != nil {
-		return written, fmt.Errorf("manifest bundle: write ZIP entry %q: %w", name, err)
-	}
-	if n != len(data) {
-		return written, fmt.Errorf("manifest bundle: write ZIP entry %q: %w", name, io.ErrShortWrite)
-	}
-	written = writtenEntry{headerOffset: w.nextOffset, dataOffset: dataOffset, size: uint32(size), crc32: checksum}
+	w.directory = appendCentralHeader(w.directory, name, written)
 	w.nextOffset = nextOffset
 	w.entryCount++
 	return written, nil
@@ -350,8 +328,7 @@ func (w *Writer) finalizeLocked() error {
 	if err != nil {
 		w.writeErr = err
 		w.closeErr = err
-		_ = w.zip.Close()
-	} else if closeErr := w.zip.Close(); closeErr != nil {
+	} else if closeErr := w.finishDirectory(); closeErr != nil {
 		w.closeErr = fmt.Errorf("manifest bundle: close ZIP: %w", closeErr)
 	}
 	w.signalLocked()

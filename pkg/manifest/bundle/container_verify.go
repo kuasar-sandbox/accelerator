@@ -242,7 +242,7 @@ func readStrictCentralDirectoryOffsets(ctx context.Context, source io.ReaderAt, 
 			}
 			offsets[index] = uint64(localOffset32)
 		} else {
-			// archive/zip.Writer emits its canonical three-value ZIP64 extra
+			// The Bundle profile requires a three-value ZIP64 extra
 			// whenever the Local Header offset reaches the 32-bit limit. It
 			// deliberately places sentinels in both size fields as well as the
 			// offset field, even though Bundle object sizes remain 32-bit.
